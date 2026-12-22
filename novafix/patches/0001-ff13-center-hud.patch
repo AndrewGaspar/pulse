@@ -1,0 +1,436 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ec41244..9f8fa1a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -84,6 +84,7 @@ set(NOVAFIX_SOURCES
+     src/game/titles/ff13/rendering/movie_aspect.cpp
+     src/game/titles/ff13/ui/backdrop/backdrop_capture.cpp
+     src/game/titles/ff13/ui/battle_hud_layout.cpp
++    src/game/titles/ff13/ui/hud_clip.cpp
+     src/game/titles/ff13/ui/gui_aspect.cpp
+     src/game/titles/ff13/ui/map_alert_vfx.cpp
+     src/game/titles/ff13/ui/menu/menu_aspect.cpp
+diff --git a/src/game/titles/ff13/ui/battle_hud_layout.cpp b/src/game/titles/ff13/ui/battle_hud_layout.cpp
+index 239aef0..762fe2e 100644
+--- a/src/game/titles/ff13/ui/battle_hud_layout.cpp
++++ b/src/game/titles/ff13/ui/battle_hud_layout.cpp
+@@ -105,7 +105,7 @@ ScopedProduct::ScopedProduct(
+     g_context = {};
+     if (!productPtr || !aspect.valid || imageBase == 0u) return;
+ 
+-    const float gutterX = HorizontalGutter(aspect);
++    const float gutterX = HudHorizontalGutter(aspect);
+     const float gutterY = VerticalGutter(aspect);
+     if (gutterX == 0.0f && gutterY == 0.0f) return;
+ 
+diff --git a/src/game/titles/ff13/ui/ff13_gui.h b/src/game/titles/ff13/ui/ff13_gui.h
+index 7cc2c15..a58f61a 100644
+--- a/src/game/titles/ff13/ui/ff13_gui.h
++++ b/src/game/titles/ff13/ui/ff13_gui.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "display/aspect_ratio.h"
++#include "settings/graphics_settings.h"
+ #include "game/core/image_view.h"
+ 
+ #include <windows.h>
+@@ -128,6 +129,11 @@ inline float HorizontalGutter(const display::AspectRatio& aspect) {
+     return std::isfinite(gutter) ? gutter : 0.0f;
+ }
+ 
++// Distance HUD elements may move out from the 16:9 area towards the screen edge.
++inline float HudHorizontalGutter(const display::AspectRatio& aspect) {
++    return settings::CenterHudEnabled() ? 0.0f : HorizontalGutter(aspect);
++}
++
+ inline float VerticalGutter(const display::AspectRatio& aspect) {
+     if (!aspect.valid || !std::isfinite(aspect.safeScaleY) ||
+         aspect.safeScaleY <= 0.0f || aspect.safeScaleY >= 1.0f) {
+diff --git a/src/game/titles/ff13/ui/hud_clip.cpp b/src/game/titles/ff13/ui/hud_clip.cpp
+new file mode 100644
+index 0000000..51ada54
+--- /dev/null
++++ b/src/game/titles/ff13/ui/hud_clip.cpp
+@@ -0,0 +1,161 @@
++#include "game/titles/ff13/ui/hud_clip.h"
++
++#include "display/aspect_ratio.h"
++#include "display/scissor_transform.h"
++#include "game/core/image_view.h"
++#include "game/titles/ff13/ui/ff13_gui.h"
++#include "game/titles/ff13/ui/scissor_fix.h"
++#include "patch/detour32.h"
++#include "settings/graphics_settings.h"
++
++#include <windows.h>
++#include <d3d9.h>
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++namespace novafix::game::ff13_ui::hud_clip {
++namespace {
++
++using ProductDrawFn = void* (__thiscall*)(void*, int);
++
++constexpr std::uint32_t kProductDrawRva = Rva(0xA0B890u);
++constexpr std::uint32_t kGameDeviceRva  = Rva(0x283EAC0u);
++constexpr std::array<std::byte, 9> kProductDrawPrefix{
++    std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC},
++    std::byte{0x83}, std::byte{0xEC}, std::byte{0x50},
++    std::byte{0x89}, std::byte{0x4D}, std::byte{0xB0}};
++
++patch::Detour32 g_productDrawDetour;
++ProductDrawFn g_productDraw{};
++IDirect3DDevice9** g_gameDevice{};
++GuiManager** g_guiManagerPointer{};
++std::uintptr_t g_imageBase{};
++
++struct ActiveClip {
++    bool active{};
++    display::ScissorRect rect{};
++};
++thread_local ActiveClip g_clip{};
++
++bool BattleHudPresent() {
++    constexpr std::uint32_t kPartyHpVtableRva = Rva(0x1143400u); // BtlHpAtb
++    const GuiManager* const manager =
++        g_guiManagerPointer ? *g_guiManagerPointer : nullptr;
++    const GuiProduct* product = manager ? manager->products : nullptr;
++    for (unsigned count = 0; product && count < 256u; ++count) {
++        if (product->root &&
++            VtableRva(product, g_imageBase) == kPartyHpVtableRva) return true;
++        product = product->next;
++    }
++    return false;
++}
++
++// These strips are longer than the authored canvas, so a wide screen would
++// show their ends. Damage numbers, target frames and other world-anchored
++// products must stay unclipped.
++bool OverhangsSafeArea(const void* product) {
++    switch (VtableRva(product, g_imageBase)) {
++    case Rva(0x11446D8u): // BtlOptName (Paradigm Shift)
++    case Rva(0x1142628u): // BtlDriveBtn (Eidolon)
++    case Rva(0x1142D30u): // BtlSummon (Gestalt gauge)
++    case Rva(0x1198D40u): // Sub-location (area name)
++        return true;
++    case Rva(0x114A190u): // Help: menus stretch this rule on purpose.
++        return BattleHudPresent();
++    default:
++        return false;
++    }
++}
++
++class ScopedSafeAreaScissor {
++public:
++    explicit ScopedSafeAreaScissor(bool enabled) {
++        if (!enabled) return;
++        const auto aspect = display::CurrentAspectRatio();
++        if (!aspect.valid || aspect.safeScaleX >= 1.0f) return;
++        IDirect3DDevice9* const device =
++            g_gameDevice ? *g_gameDevice : nullptr;
++        D3DVIEWPORT9 viewport{};
++        if (!device || FAILED(device->GetViewport(&viewport)) ||
++            viewport.Width != aspect.width ||
++            viewport.Height != aspect.height ||
++            FAILED(device->GetScissorRect(&previousRect_)) ||
++            FAILED(device->GetRenderState(D3DRS_SCISSORTESTENABLE,
++                                          &previousEnabled_))) {
++            return;
++        }
++        const auto safe = display::FitAuthoredScissorRectToViewport(
++            {0, 0, 1280, 720}, aspect);
++        const RECT rect{safe.left, 0, safe.right,
++                        static_cast<LONG>(aspect.height)};
++        if (!SetRect(device, rect)) return;
++        device->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
++        device_ = device;
++        g_clip = {true, {rect.left, rect.top, rect.right, rect.bottom}};
++    }
++
++    ~ScopedSafeAreaScissor() {
++        if (!device_) return;
++        g_clip = previousClip_;
++        device_->SetRenderState(D3DRS_SCISSORTESTENABLE, previousEnabled_);
++        SetRect(device_, previousRect_);
++    }
++
++    ScopedSafeAreaScissor(const ScopedSafeAreaScissor&) = delete;
++    ScopedSafeAreaScissor& operator=(const ScopedSafeAreaScissor&) = delete;
++
++private:
++    // The rectangle is already in back-buffer pixels.
++    static bool SetRect(IDirect3DDevice9* device, const RECT& rect) {
++        const scissor_fix::ScopedBypass bypass;
++        return SUCCEEDED(device->SetScissorRect(&rect));
++    }
++
++    IDirect3DDevice9* device_{};
++    ActiveClip previousClip_{g_clip};
++    RECT previousRect_{};
++    DWORD previousEnabled_{};
++};
++
++void* __fastcall ProductDrawHook(void* product, void*, int pass) {
++    const ScopedSafeAreaScissor scissor(
++        settings::CenterHudEnabled() && OverhangsSafeArea(product));
++    return g_productDraw(product, pass);
++}
++
++} // namespace
++
++void Prepare(const ImageView& image) {
++    g_imageBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
++    g_gameDevice = reinterpret_cast<IDirect3DDevice9**>(
++        Target(image, kGameDeviceRva));
++    g_guiManagerPointer = reinterpret_cast<GuiManager**>(
++        Target(image, kGuiManagerPointerRva));
++}
++
++bool InstallDetour(const ImageView& image) {
++    return g_productDrawDetour.Install(
++        "ff13-hud-safe-area-clip", Target(image, kProductDrawRva),
++        reinterpret_cast<void*>(&ProductDrawHook), kProductDrawPrefix,
++        reinterpret_cast<void**>(&g_productDraw));
++}
++
++void Revert() {
++    g_productDrawDetour.RevertAndClear(g_productDraw);
++}
++
++// The sprite renderer reads the scissor back and submits it again. It is
++// already in back-buffer pixels, so it must not be transformed twice.
++bool ActiveRect(const display::ScissorRect& source,
++                display::ScissorRect& output) {
++    if (!g_clip.active ||
++        source.left != g_clip.rect.left || source.top != g_clip.rect.top ||
++        source.right != g_clip.rect.right ||
++        source.bottom != g_clip.rect.bottom) return false;
++    output = g_clip.rect;
++    return true;
++}
++
++} // namespace novafix::game::ff13_ui::hud_clip
+diff --git a/src/game/titles/ff13/ui/hud_clip.h b/src/game/titles/ff13/ui/hud_clip.h
+new file mode 100644
+index 0000000..0891153
+--- /dev/null
++++ b/src/game/titles/ff13/ui/hud_clip.h
+@@ -0,0 +1,20 @@
++#pragma once
++
++namespace novafix::display {
++struct ScissorRect;
++}
++
++namespace novafix::game {
++class ImageView;
++}
++
++namespace novafix::game::ff13_ui::hud_clip {
++
++// Clips HUD strips that were authored to run off a 16:9 screen.
++void Prepare(const ImageView& image);
++bool InstallDetour(const ImageView& image);
++void Revert();
++bool ActiveRect(const display::ScissorRect& source,
++                display::ScissorRect& output);
++
++} // namespace novafix::game::ff13_ui::hud_clip
+diff --git a/src/game/titles/ff13/ui/menu/menu_aspect.cpp b/src/game/titles/ff13/ui/menu/menu_aspect.cpp
+index 4e0319f..f9fea30 100644
+--- a/src/game/titles/ff13/ui/menu/menu_aspect.cpp
++++ b/src/game/titles/ff13/ui/menu/menu_aspect.cpp
+@@ -4,6 +4,7 @@
+ #include "game/core/image_view.h"
+ #include "game/titles/ff13/ui/battle_hud_layout.h"
+ #include "game/titles/ff13/ui/ff13_gui.h"
++#include "game/titles/ff13/ui/hud_clip.h"
+ #include "game/titles/ff13/ui/menu/menu_chrome.h"
+ #include "game/titles/ff13/ui/menu/menu_layout.h"
+ #include "game/titles/ff13/ui/menu/menu_list_clip.h"
+@@ -136,12 +137,14 @@ void Prepare(const ImageView& image) {
+     menu_chrome::Prepare(image);
+     menu_layout::Prepare(image);
+     battle_hud_layout::Prepare(image);
++    hud_clip::Prepare(image);
+     menu_list_clip::Prepare(image);
+ }
+ 
+ bool InstallDetours(const ImageView& image) {
+     return menu_chrome::InstallDetour(image) &&
+         battle_hud_layout::InstallDetour(image) &&
++        hud_clip::InstallDetour(image) &&
+         g_listCursorDetour.Install(
+             "ff13-list-cursor-anchor", Target(image, kListCursorRva),
+             reinterpret_cast<void*>(&LocalCursorHook<&g_listCursor>),
+@@ -177,6 +180,7 @@ bool InstallDetours(const ImageView& image) {
+ }
+ 
+ void Revert() {
++    hud_clip::Revert();
+     battle_hud_layout::Revert();
+     menu_list_clip::Revert();
+     g_partyStatusStripDrawDetour.RevertAndClear(g_partyStatusStripDraw);
+@@ -190,7 +194,8 @@ void Revert() {
+ 
+ bool ActiveGuiListScissorRect(const display::ScissorRect& source,
+                              display::ScissorRect& output) {
+-    return menu_list_clip::ActiveRect(source, output);
++    return hud_clip::ActiveRect(source, output) ||
++        menu_list_clip::ActiveRect(source, output);
+ }
+ 
+ } // namespace novafix::game::ff13_ui::menu_aspect
+diff --git a/src/game/titles/ff13/ui/menu/menu_layout.cpp b/src/game/titles/ff13/ui/menu/menu_layout.cpp
+index b172dc9..dd5c703 100644
+--- a/src/game/titles/ff13/ui/menu/menu_layout.cpp
++++ b/src/game/titles/ff13/ui/menu/menu_layout.cpp
+@@ -611,7 +611,8 @@ int __fastcall MenuProductUpdateHook(void* productPtr, void*, float delta) {
+                 if (root && !root->parent &&
+                     VtableRva(root, g_imageBase) == kNodeGroupVtableRva) {
+                     g_menuColumnUpdate.subLocationRoot = root;
+-                    g_menuColumnUpdate.subLocationRightOffset = gutterX;
++                    g_menuColumnUpdate.subLocationRightOffset =
++                        HudHorizontalGutter(aspect);
+                     g_menuColumnUpdate.subLocationBottomOffset = gutterY;
+                 }
+             }
+diff --git a/src/game/titles/ff13/ui/minimap_layout.h b/src/game/titles/ff13/ui/minimap_layout.h
+index 7e1546a..6def482 100644
+--- a/src/game/titles/ff13/ui/minimap_layout.h
++++ b/src/game/titles/ff13/ui/minimap_layout.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "display/aspect_ratio.h"
++#include "settings/graphics_settings.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -57,7 +58,9 @@ inline MinimapLayout ResolveMinimapLayout(
+         (authoredCenterX / 640.0f - 1.0f);
+     const float pivotY = aspect.safeScaleY *
+         (1.0f - authoredCenterY / 360.0f);
+-    const float shiftX = 1.0f - aspect.safeScaleX -
++    const float edgeShiftX = settings::CenterHudEnabled()
++        ? 0.0f : 1.0f - aspect.safeScaleX;
++    const float shiftX = edgeShiftX -
+         (scale - 1.0f) * radiusX +
+         2.0f * horizontalOffset / static_cast<float>(aspect.width);
+     const float shiftY = 1.0f - aspect.safeScaleY -
+diff --git a/src/overlay/panels/graphics_panel.cpp b/src/overlay/panels/graphics_panel.cpp
+index f397866..f1ae915 100644
+--- a/src/overlay/panels/graphics_panel.cpp
++++ b/src/overlay/panels/graphics_panel.cpp
+@@ -490,6 +490,13 @@ void DrawGraphicsSettings() {
+                 }
+             }
+             if (minimapAvailable) {
++                if (title == game::Title::FinalFantasyXIII) {
++                    widgets::SettingRow("Center HUD",
++                                        "Keeps the HUD inside the centred 16:9 area on ultrawide displays");
++                    if (ImGui::Checkbox("##CenterHud", &g_settings.centerHud)) {
++                        SaveSettings();
++                    }
++                }
+                 widgets::SettingRow("Round minimap");
+                 if (ImGui::Checkbox("##RoundMinimap", &g_settings.roundMinimap)) {
+                     SaveSettings();
+diff --git a/src/settings/default_config.cpp b/src/settings/default_config.cpp
+index e28d41b..9c1808b 100644
+--- a/src/settings/default_config.cpp
++++ b/src/settings/default_config.cpp
+@@ -115,6 +115,10 @@ void AppendGraphics(std::string& output, game::Title title) {
+         AppendBoolean(output, "HardwareShadowPcf",
+                       value.ff13HardwareShadowPcf);
+     }
++    if (title == game::Title::FinalFantasyXIII) {
++        AppendLine(output, "; Keep the HUD inside the centred 16:9 area on ultrawide displays");
++        AppendBoolean(output, "CenterHud", value.centerHud);
++    }
+     AppendBoolean(output, "RoundMinimap", value.roundMinimap);
+     AppendValue(output, "MinimapScale", value.minimapScale);
+     AppendValue(output, "MinimapHorizontalOffset",
+diff --git a/src/settings/graphics_settings.cpp b/src/settings/graphics_settings.cpp
+index a8659f6..2b300ac 100644
+--- a/src/settings/graphics_settings.cpp
++++ b/src/settings/graphics_settings.cpp
+@@ -26,6 +26,7 @@ std::wstring g_launcherPath;
+ std::atomic_bool g_launcherIntegration{true};
+ std::atomic<game::Title> g_title{game::Title::Unknown};
+ std::atomic_bool g_correctScreenSpaceAlignment{true};
++std::atomic_bool g_centerHud{false};
+ std::atomic_bool g_roundMinimap{false};
+ 
+ void ApplyLiveFields(GraphicsSettings& target,
+@@ -34,6 +35,8 @@ void ApplyLiveFields(GraphicsSettings& target,
+     target.correctScreenSpaceAlignment = source.correctScreenSpaceAlignment;
+     g_correctScreenSpaceAlignment.store(
+         source.correctScreenSpaceAlignment, std::memory_order_release);
++    target.centerHud = source.centerHud;
++    g_centerHud.store(source.centerHud, std::memory_order_release);
+     target.roundMinimap = source.roundMinimap;
+     g_roundMinimap.store(source.roundMinimap, std::memory_order_release);
+     target.minimapScale = source.minimapScale;
+@@ -169,6 +172,9 @@ GraphicsSettings LoadSettings() {
+         loaded.correctScreenSpaceAlignment = ini::ReadBoolean(
+             g_configPath, L"Graphics", L"CorrectScreenSpaceAlignment",
+             loaded.correctScreenSpaceAlignment);
++        loaded.centerHud = ini::ReadBoolean(
++            g_configPath, L"Graphics", L"CenterHud",
++            loaded.centerHud);
+         loaded.roundMinimap = ini::ReadBoolean(
+             g_configPath, L"Graphics", L"RoundMinimap",
+             loaded.roundMinimap);
+@@ -199,6 +205,7 @@ GraphicsSettings LoadSettings() {
+     Normalize(loaded);
+     g_correctScreenSpaceAlignment.store(
+         loaded.correctScreenSpaceAlignment, std::memory_order_release);
++    g_centerHud.store(loaded.centerHud, std::memory_order_release);
+     g_roundMinimap.store(loaded.roundMinimap, std::memory_order_release);
+     return loaded;
+ }
+@@ -267,6 +274,7 @@ bool SaveConfig(const GraphicsSettings& value) {
+         AddSetting(entries, L"HardwareShadowPcf",
+                    value.ff13HardwareShadowPcf);
+     }
++    AddSetting(entries, L"CenterHud", value.centerHud);
+     AddSetting(entries, L"RoundMinimap", value.roundMinimap);
+     AddSetting(entries, L"MinimapScale", value.minimapScale);
+     AddSetting(entries, L"MinimapHorizontalOffset",
+@@ -346,6 +354,11 @@ bool CorrectScreenSpaceAlignmentEnabled() {
+     return g_correctScreenSpaceAlignment.load(std::memory_order_acquire);
+ }
+ 
++bool CenterHudEnabled() {
++    g_store.EnsureLoaded(&LoadSettings);
++    return g_centerHud.load(std::memory_order_acquire);
++}
++
+ bool RoundMinimapEnabled() {
+     g_store.EnsureLoaded(&LoadSettings);
+     return g_roundMinimap.load(std::memory_order_acquire);
+diff --git a/src/settings/graphics_settings.h b/src/settings/graphics_settings.h
+index dbb3aac..a330e59 100644
+--- a/src/settings/graphics_settings.h
++++ b/src/settings/graphics_settings.h
+@@ -28,6 +28,7 @@ struct GraphicsSettings {
+     bool highResolutionScissorFix{true};
+     bool optimizeUiVertexBuffer{true};
+     bool correctScreenSpaceAlignment{true};
++    bool centerHud{false};
+     bool roundMinimap{false};
+     float minimapScale{1.0f};
+     float minimapHorizontalOffset{0.0f};
+@@ -45,6 +46,7 @@ GraphicsSettings Active();
+ GraphicsSettings Stored();
+ void PreviewGraphics(const GraphicsSettings& value);
+ bool CorrectScreenSpaceAlignmentEnabled();
++bool CenterHudEnabled();
+ bool RoundMinimapEnabled();
+ bool OverridesLauncherGraphics();
+ bool Save(const GraphicsSettings& value);
