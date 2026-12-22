@@ -9,9 +9,10 @@ game files, and nothing here changes the game's executable on disk or its Steam 
 | Goal | State |
 |---|---|
 | HUD kept inside the centred 16:9 area on ultrawide | working in the field and in battle; menus not yet |
-| True HDR | planned |
-| DLAA | planned |
-| Frame generation | planned |
+| True HDR | in development |
+| DLAA | works in a stand-alone test ([`experiments/dlss-helper`](experiments/dlss-helper)), not in the game yet |
+| Frame generation | works in the same test, not in the game yet |
+| Stereo 3D | first proof, in development |
 | Ambient occlusion, soft shadows | planned |
 
 ## Centred HUD
