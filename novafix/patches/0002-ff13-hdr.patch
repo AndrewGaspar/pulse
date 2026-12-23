@@ -1,0 +1,2363 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9f8fa1a..b2b617e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -52,6 +52,9 @@ set(NOVAFIX_SOURCES
+     src/d3d9/shaders/minimap_shader_variant.cpp
+     src/d3d9/presentation/presentation_setup.cpp
+     src/d3d9/device/redundant_state_filter.cpp
++    src/d3d9/hdr/display_luminance.cpp
++    src/d3d9/hdr/hdr_pipeline.cpp
++    src/d3d9/hdr/hdr_shaders.cpp
+     src/d3d9/shaders/shader_bytecode_identity.cpp
+     src/d3d9/shaders/shader_corrections.cpp
+     src/d3d9/presentation/presentation_router.cpp
+diff --git a/README.md b/README.md
+index 802eb91..9472d38 100644
+--- a/README.md
++++ b/README.md
+@@ -103,6 +103,22 @@ WINEDLLOVERRIDES="d3d9=n,b" %command%
+ 
+ That's basically it for the install
+ 
++#### HDR (XIII only)
++
++`Hdr=On` in `NovaFix.ini` (or `F10`, Graphics, HDR, then restart) keeps the light the game normally cuts off above white. It needs:
++
++- a display and desktop with HDR turned on before the game starts. A compositor that only switches to HDR when a game asks for it isn't enough
++- a Proton build with Wine's Wayland driver, such as GE-Proton. Valve's Proton Experimental has no switch for it, so the game runs through XWayland there and HDR is refused
++- these launch options:
++
++```sh
++PROTON_ENABLE_WAYLAND=1 PROTON_USE_WOW64=1 WINEDLLOVERRIDES="d3d9=n,b" %command%
++```
++
++`PROTON_USE_WOW64=1` isn't about HDR. Under the Wayland driver the plain 32-bit mode reports 0 MB of video memory, and the game then stops with "Could not secure sufficient VRAM"
++
++Set `HdrPeak` to what your display can show in a small area. `HdrPaperWhite` and `HdrHudBrightness` set how bright normal white is in the 3D picture and in the HUD. All three can be changed while playing. If the display is in SDR mode or HDR is refused, the game runs as if `Hdr` was off, and the menu says why
++
+ 
+ 
+ 
+diff --git a/src/d3d9/device/device_hooks.cpp b/src/d3d9/device/device_hooks.cpp
+index 1a23fe0..bf974c5 100644
+--- a/src/d3d9/device/device_hooks.cpp
++++ b/src/d3d9/device/device_hooks.cpp
+@@ -7,6 +7,7 @@
+ #include "d3d9/device/device_state_hooks.h"
+ #include "d3d9/device/mip_lod_bias_controller.h"
+ #include "d3d9/device/redundant_state_filter.h"
++#include "d3d9/hdr/hdr_pipeline.h"
+ #include "d3d9/presentation/presentation_router.h"
+ #include "d3d9/presentation/presentation_setup.h"
+ #include "d3d9/presentation/swap_chain_proxy.h"
+@@ -82,6 +83,7 @@ void PrepareForDeviceReset(IDirect3DDevice9* device) {
+         game::ff13_hw_shadow_pcf::OnBeforeReset(device);
+     }
+     overlay::BeforeDeviceReset(device);
++    hdr::BeforeDeviceReset(device);
+     mip_lod_bias::ResetSamplerCache();
+     redundant_state_filter::Invalidate(device);
+     presentation::ResetPath();
+@@ -127,6 +129,10 @@ ULONG STDMETHODCALLTYPE DeviceReleaseHook(IDirect3DDevice9* self) {
+     const auto& functions = FindDeviceVtable(self);
+     if (!functions.release) return 0;
+     ULONG references = functions.release(self);
++    if (hdr::OnDeviceReleased(self, references, overlay::OwnsDevice(self))) {
++        // As below: the nested Release has retired this device
++        return 0;
++    }
+     if (references == 1 && overlay::OwnsDevice(self)) {
+         // ImGui owns the sole remaining reference. Its shutdown performs the
+         // final (nested) Release and the nested hook retires this device.
+@@ -267,6 +273,7 @@ HRESULT STDMETHODCALLTYPE DeviceResetHook(
+         Log("XIII recovery Reset preserving swap-chain parameters: cooperative=0x%08lX",
+             static_cast<unsigned long>(cooperativeResult));
+     }
++    hdr::PrepareParameters(self, parameters);
+     PrepareForDeviceReset(self);
+     const HRESULT result = functions.reset(self, parameters);
+     overlay::AfterDeviceReset(self, result);
+@@ -306,6 +313,7 @@ HRESULT STDMETHODCALLTYPE DeviceResetExHook(
+             d3dEx, creation.AdapterOrdinal, parameters, fullscreenMode,
+             adjustedMode);
+ 
++    hdr::PrepareParameters(self, parameters);
+     PrepareForDeviceReset(self);
+     const HRESULT result =
+         functions.resetEx(self, parameters, effectiveMode);
+diff --git a/src/d3d9/device/factory_hooks.cpp b/src/d3d9/device/factory_hooks.cpp
+index 7e0ab25..35c02ee 100644
+--- a/src/d3d9/device/factory_hooks.cpp
++++ b/src/d3d9/device/factory_hooks.cpp
+@@ -3,6 +3,7 @@
+ #include "diagnostics/log.h"
+ #include "patch/pointer_hook.h"
+ #include "d3d9/device/device_hooks.h"
++#include "d3d9/hdr/hdr_pipeline.h"
+ #include "d3d9/presentation/presentation_setup.h"
+ #include "game/core/features.h"
+ #include "game/shared/ui/startup_module_notification.h"
+@@ -74,6 +75,7 @@ void CompleteDeviceCreation(
+         backBuffer->Release();
+     }
+ 
++    hdr::Install(device);
+     device_hooks::Register(
+         device, state.window, state.forcedProfile, parameters, extended);
+     game::startup_module_notification::RetryDeferredInstallation();
+@@ -91,8 +93,18 @@ HRESULT STDMETHODCALLTYPE CreateDeviceHook(
+     const presentation_setup::DeviceCreationState state =
+         presentation_setup::PrepareDeviceCreation(
+             self, adapter, focusWindow, parameters);
+-    const HRESULT result = createDevice(
+-        self, adapter, type, focusWindow, behavior, parameters, output);
++    const auto create = [&] {
++        return createDevice(
++            self, adapter, type, focusWindow, behavior, parameters, output);
++    };
++    const D3DPRESENT_PARAMETERS sdr =
++        parameters ? *parameters : D3DPRESENT_PARAMETERS{};
++    hdr::PrepareParameters(self, parameters);
++    HRESULT result = create();
++    if (hdr::DiscardRefusedDevice(result, output)) {
++        *parameters = sdr;
++        result = create();
++    }
+     CompleteDeviceCreation(
+         "CreateDevice", result, output ? *output : nullptr,
+         state, parameters, false);
+@@ -115,9 +127,19 @@ HRESULT STDMETHODCALLTYPE CreateDeviceExHook(
+     D3DDISPLAYMODEEX* effectiveMode =
+         presentation_setup::ResolveFullscreenMode(
+             self, adapter, parameters, fullscreenMode, adjustedMode);
+-    const HRESULT result = createDeviceEx(
+-        self, adapter, type, focusWindow, behavior, parameters,
+-        effectiveMode, output);
++    const auto create = [&] {
++        return createDeviceEx(
++            self, adapter, type, focusWindow, behavior, parameters,
++            effectiveMode, output);
++    };
++    const D3DPRESENT_PARAMETERS sdr =
++        parameters ? *parameters : D3DPRESENT_PARAMETERS{};
++    hdr::PrepareParameters(self, parameters);
++    HRESULT result = create();
++    if (hdr::DiscardRefusedDevice(result, output)) {
++        *parameters = sdr;
++        result = create();
++    }
+     if (SUCCEEDED(result) && fullscreenMode && effectiveMode) {
+         *fullscreenMode = *effectiveMode;
+     }
+diff --git a/src/d3d9/hdr/bytecode/color_grade.h b/src/d3d9/hdr/bytecode/color_grade.h
+new file mode 100644
+index 0000000..7898e5f
+--- /dev/null
++++ b/src/d3d9/hdr/bytecode/color_grade.h
+@@ -0,0 +1,76 @@
++#pragma once
++
++#include <windows.h>
++
++// Generated from ../color_grade.hlsl by ../compile_shaders.sh; do not edit.
++namespace novafix::d3d9::hdr::bytecode {
++
++inline constexpr DWORD kColorGrade[] = {
++    0xffff0300, 0x05000051, 0xa00f0001, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0002, 0x3f800000, 0x3f800000, 0x3f800000,
++    0x00000000, 0x05000051, 0xa00f0003, 0x437f0000, 0x437f0000, 0x437f0000,
++    0x00000000, 0x05000051, 0xa00f0004, 0x3f000000, 0x3f000000, 0x3f000000,
++    0x00000000, 0x05000051, 0xa00f0005, 0x3b800000, 0x3b800000, 0x3b800000,
++    0x00000000, 0x05000051, 0xa00f0006, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0007, 0xbf800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0008, 0x40000000, 0x00000000, 0x00000000,
++    0x00000000, 0x0200001f, 0x80000005, 0x90030000, 0x0200001f, 0x80010005,
++    0x90030001, 0x0200001f, 0x90000000, 0xa00f0801, 0x0200001f, 0x90000000,
++    0xa00f0800, 0x03000042, 0x800f0000, 0x90040000, 0xa0e40800, 0x0300000b,
++    0x80070001, 0x80240000, 0xa0240001, 0x0300000a, 0x80070002, 0x80240001,
++    0xa0240002, 0x03000005, 0x80070003, 0x80240002, 0xa0240003, 0x02000013,
++    0x800f0004, 0x80240003, 0x03000002, 0x80070004, 0x80240003, 0x81e40004,
++    0x03000002, 0x80070003, 0x80240003, 0x81240004, 0x03000002, 0x80070005,
++    0x80240004, 0xa0240004, 0x03000005, 0x80070005, 0x80240005, 0xa0240005,
++    0x03000002, 0x80070004, 0x80240004, 0xa0240002, 0x0300000a, 0x80070004,
++    0x80240004, 0xa0240003, 0x03000002, 0x80070004, 0x80240004, 0xa0240004,
++    0x03000005, 0x80070004, 0x80240004, 0xa0240005, 0x02000001, 0x80010006,
++    0x80000005, 0x02000001, 0x80020006, 0xa0000004, 0x02000001, 0x800f0006,
++    0x80040006, 0x02000001, 0x800f0007, 0xa0e40006, 0x02000001, 0x80030007,
++    0x80040006, 0x02000001, 0x800f0006, 0x80e40007, 0x0300005f, 0x800f0006,
++    0x80e40006, 0xa0e40801, 0x02000001, 0x80010007, 0x80550005, 0x02000001,
++    0x80020007, 0xa0000004, 0x02000001, 0x800f0007, 0x80040007, 0x02000001,
++    0x800f0008, 0xa0e40006, 0x02000001, 0x80030008, 0x80040007, 0x02000001,
++    0x800f0007, 0x80e40008, 0x0300005f, 0x800f0007, 0x80e40007, 0xa0e40801,
++    0x02000001, 0x80010005, 0x80aa0005, 0x02000001, 0x80020005, 0xa0000004,
++    0x02000001, 0x800f0005, 0x80040005, 0x02000001, 0x800f0008, 0xa0e40006,
++    0x02000001, 0x80030008, 0x80040005, 0x02000001, 0x800f0005, 0x80e40008,
++    0x0300005f, 0x800f0005, 0x80e40005, 0xa0e40801, 0x02000001, 0x80020006,
++    0x80550007, 0x02000001, 0x80040006, 0x80aa0005, 0x02000001, 0x80010005,
++    0x80000004, 0x02000001, 0x80020005, 0xa0000004, 0x02000001, 0x800f0005,
++    0x80040005, 0x02000001, 0x800f0007, 0xa0e40006, 0x02000001, 0x80030007,
++    0x80040005, 0x02000001, 0x800f0005, 0x80e40007, 0x0300005f, 0x800f0005,
++    0x80e40005, 0xa0e40801, 0x02000001, 0x80010007, 0x80550004, 0x02000001,
++    0x80020007, 0xa0000004, 0x02000001, 0x800f0007, 0x80040007, 0x02000001,
++    0x800f0008, 0xa0e40006, 0x02000001, 0x80030008, 0x80040007, 0x02000001,
++    0x800f0007, 0x80e40008, 0x0300005f, 0x800f0007, 0x80e40007, 0xa0e40801,
++    0x02000001, 0x80010004, 0x80aa0004, 0x02000001, 0x80020004, 0xa0000004,
++    0x02000001, 0x800f0004, 0x80040004, 0x02000001, 0x800f0008, 0xa0e40006,
++    0x02000001, 0x80030008, 0x80040004, 0x02000001, 0x800f0004, 0x80e40008,
++    0x0300005f, 0x800f0004, 0x80e40004, 0xa0e40801, 0x02000001, 0x80020005,
++    0x80550007, 0x02000001, 0x80040005, 0x80aa0004, 0x02000001, 0x80070004,
++    0x80240006, 0x03000002, 0x80070005, 0x80240005, 0x81240004, 0x03000005,
++    0x80070003, 0x80240003, 0x80240005, 0x03000002, 0x80070003, 0x80240004,
++    0x80240003, 0x0400005a, 0x80080001, 0x90040001, 0x90040001, 0xa0000001,
++    0x03000002, 0x80080001, 0x80ff0001, 0xa0000000, 0x03000002, 0x80080001,
++    0x80ff0001, 0xa0000007, 0x02000001, 0x80180001, 0x80ff0001, 0x03000005,
++    0x80080001, 0x80ff0001, 0xa0000008, 0x02000001, 0x80180001, 0x80ff0001,
++    0x03000005, 0x80080001, 0x80ff0001, 0xa0aa0000, 0x03000002, 0x80080001,
++    0x81ff0001, 0xa0000002, 0x02000023, 0x80080001, 0x80ff0001, 0x0200000f,
++    0x80080001, 0x80ff0001, 0x03000005, 0x80080001, 0xa0550000, 0x80ff0001,
++    0x0200000e, 0x80080001, 0x80ff0001, 0x02000001, 0x80070004, 0x80ff0001,
++    0x03000005, 0x80070004, 0x80240004, 0x80240003, 0x02000001, 0x80030005,
++    0x80ff0001, 0x03000002, 0x80030005, 0x81040005, 0xa0040002, 0x03000005,
++    0x80070006, 0x80000005, 0x80240003, 0x03000005, 0x80070006, 0x80240006,
++    0x80240003, 0x03000005, 0x80070006, 0x80240006, 0x80240003, 0x03000002,
++    0x80070004, 0x80240004, 0x80240006, 0x03000002, 0x80070003, 0x80240003,
++    0x80550005, 0x02000023, 0x80080001, 0xa0ff0000, 0x03000002, 0x80080001,
++    0x80ff0001, 0xa0000007, 0x04000058, 0x80080001, 0x80ff0001, 0xa0000001,
++    0xa0000002, 0x04000058, 0x80070003, 0x81ff0001, 0x80240003, 0x80240004,
++    0x03000002, 0x80070001, 0x80240001, 0xa0240002, 0x03000002, 0x80070001,
++    0x80240001, 0x81240002, 0x03000005, 0x80070001, 0x80240003, 0x80240001,
++    0x02000001, 0x80080001, 0x80ff0000, 0x02000001, 0x800f0800, 0x80e40001,
++    0x0000ffff,
++};
++
++} // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/bytecode/glare_composite.h b/src/d3d9/hdr/bytecode/glare_composite.h
+new file mode 100644
+index 0000000..1a1a6b7
+--- /dev/null
++++ b/src/d3d9/hdr/bytecode/glare_composite.h
+@@ -0,0 +1,31 @@
++#pragma once
++
++#include <windows.h>
++
++// Generated from ../glare_composite.hlsl by ../compile_shaders.sh; do not edit.
++namespace novafix::d3d9::hdr::bytecode {
++
++inline constexpr DWORD kGlareComposite[] = {
++    0xffff0300, 0x05000051, 0xa00f0002, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0003, 0x3f800000, 0x3f800000, 0x3f800000,
++    0x3f800000, 0x0200001f, 0x80000005, 0x90030000, 0x0200001f, 0x90000000,
++    0xa00f0801, 0x0200001f, 0x90000000, 0xa00f0802, 0x0200001f, 0x90000000,
++    0xa00f0803, 0x0200001f, 0x90000000, 0xa00f0804, 0x0200001f, 0x90000000,
++    0xa00f0805, 0x0200001f, 0x90000000, 0xa00f0806, 0x0200001f, 0x90000000,
++    0xa00f0800, 0x03000042, 0x800f0000, 0x90040000, 0xa0e40801, 0x03000042,
++    0x800f0001, 0x90040000, 0xa0e40802, 0x03000002, 0x800f0000, 0x80e40000,
++    0x80e40001, 0x03000042, 0x800f0001, 0x90040000, 0xa0e40803, 0x03000002,
++    0x800f0000, 0x80e40000, 0x80e40001, 0x03000042, 0x800f0001, 0x90040000,
++    0xa0e40804, 0x03000002, 0x800f0000, 0x80e40000, 0x80e40001, 0x03000042,
++    0x800f0001, 0x90040000, 0xa0e40805, 0x03000002, 0x800f0000, 0x80e40000,
++    0x80e40001, 0x03000042, 0x800f0001, 0x90040000, 0xa0e40806, 0x03000002,
++    0x800f0000, 0x80e40000, 0x80e40001, 0x03000005, 0x800f0000, 0x80e40000,
++    0xa0000001, 0x02000001, 0x801f0000, 0x80e40000, 0x03000042, 0x800f0001,
++    0x90040000, 0xa0e40800, 0x03000005, 0x800f0001, 0x80e40001, 0xa0000000,
++    0x0300000b, 0x800f0001, 0x80e40001, 0xa0e40002, 0x02000001, 0x801f0002,
++    0x80e40001, 0x03000002, 0x800f0002, 0x81e40002, 0xa0e40003, 0x03000005,
++    0x800f0000, 0x80e40000, 0x80e40002, 0x03000002, 0x800f0800, 0x80e40001,
++    0x80e40000, 0x0000ffff,
++};
++
++} // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/bytecode/one.h b/src/d3d9/hdr/bytecode/one.h
+new file mode 100644
+index 0000000..4bdd20e
+--- /dev/null
++++ b/src/d3d9/hdr/bytecode/one.h
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include <windows.h>
++
++// Generated from ../one.hlsl by ../compile_shaders.sh; do not edit.
++namespace novafix::d3d9::hdr::bytecode {
++
++inline constexpr DWORD kOne[] = {
++    0xffff0300, 0x05000051, 0xa00f0000, 0x3f800000, 0x3f800000, 0x3f800000,
++    0x3f800000, 0x02000001, 0x800f0800, 0xa0e40000, 0x0000ffff,
++};
++
++} // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/bytecode/output.h b/src/d3d9/hdr/bytecode/output.h
+new file mode 100644
+index 0000000..cff7ebc
+--- /dev/null
++++ b/src/d3d9/hdr/bytecode/output.h
+@@ -0,0 +1,76 @@
++#pragma once
++
++#include <windows.h>
++
++// Generated from ../output.hlsl by ../compile_shaders.sh; do not edit.
++namespace novafix::d3d9::hdr::bytecode {
++
++inline constexpr DWORD kOutput[] = {
++    0xffff0300, 0x05000051, 0xa00f0002, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0003, 0x3f800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0004, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0005, 0x437f0000, 0x437f0000, 0x437f0000,
++    0x00000000, 0x05000051, 0xa00f0006, 0x3f000000, 0x3f000000, 0x3f000000,
++    0x00000000, 0x05000051, 0xa00f0007, 0x3b808081, 0x3b808081, 0x3b808081,
++    0x00000000, 0x05000051, 0xa00f0008, 0xbf000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0009, 0x3fc00000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000a, 0x400ccccd, 0x400ccccd, 0x400ccccd,
++    0x00000000, 0x05000051, 0xa00f000b, 0x3a83126f, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000c, 0x3fb8aa3b, 0x00000000, 0x00000000,
++    0x00000000, 0x0200001f, 0x80000005, 0x90030000, 0x0200001f, 0x90000000,
++    0xa00f0801, 0x0200001f, 0x90000000, 0xa00f0800, 0x03000042, 0x800f0000,
++    0x90040000, 0xa0e40800, 0x03000005, 0x80070001, 0xa0aa0000, 0x80240000,
++    0x04000058, 0x80080001, 0xa1ff0000, 0xa0000002, 0xa0000003, 0x02050029,
++    0x80ff0001, 0x81ff0001, 0x03000042, 0x800f0002, 0x90040000, 0xa0e40801,
++    0x0300000b, 0x80070002, 0x80240002, 0xa0240004, 0x02000001, 0x80170003,
++    0x80240002, 0x03000005, 0x80070003, 0x80240003, 0xa0240005, 0x03000002,
++    0x80070003, 0x80240003, 0xa0240006, 0x02000013, 0x800f0004, 0x80240003,
++    0x03000002, 0x80070003, 0x80240003, 0x81e40004, 0x03000005, 0x80070003,
++    0x80240003, 0xa0240007, 0x03000002, 0x80080001, 0x81ff0000, 0xa0000003,
++    0x03000005, 0x80070002, 0x80240002, 0x80ff0001, 0x03000005, 0x80070003,
++    0x80240003, 0x80ff0001, 0x03000002, 0x80070003, 0x80240000, 0x81240003,
++    0x03000005, 0x80070003, 0xa0aa0000, 0x80240003, 0x03000002, 0x80070002,
++    0x80240002, 0x80240003, 0x02000001, 0x80070001, 0x80240002, 0x0000002a,
++    0x0000002b, 0x03000002, 0x80080001, 0xa0000001, 0xa0000008, 0x04000058,
++    0x80080001, 0x80ff0001, 0xa0000002, 0xa0000003, 0x02000001, 0x800f0002,
++    0x80e40003, 0x04000058, 0x80010002, 0x81ff0001, 0x80000002, 0x80000000,
++    0x02000001, 0x80010003, 0x80000002, 0x02000001, 0x800f0002, 0x80e40003,
++    0x04000058, 0x80010002, 0x81ff0001, 0x80550002, 0x80550000, 0x02000001,
++    0x80020003, 0x80000002, 0x02000001, 0x800f0002, 0x80e40003, 0x04000058,
++    0x80010000, 0x81ff0001, 0x80aa0002, 0x80aa0000, 0x02000001, 0x80040003,
++    0x80000000, 0x02000001, 0x800f0000, 0x80e40003, 0x04000058, 0x80010000,
++    0x81ff0001, 0x80ff0000, 0xa0000003, 0x02000001, 0x80080003, 0x80000000,
++    0x02000001, 0x800f0000, 0x80e40003, 0x02000001, 0x800f0002, 0x80e40003,
++    0x04000058, 0x800f0000, 0x81ff0001, 0x80e40002, 0x80e40000, 0x02000001,
++    0x800f0003, 0x80e40000, 0x02000001, 0x80010000, 0x80ff0001, 0x03000002,
++    0x80020000, 0x81ff0001, 0xa0000003, 0x02050029, 0x80550000, 0x81550000,
++    0x03000002, 0x80020000, 0xa1000001, 0xa0000009, 0x04000058, 0x80020000,
++    0x80550000, 0xa0000002, 0xa0000003, 0x02050029, 0x80550000, 0x81550000,
++    0x02000001, 0x800e0000, 0x80900001, 0x0300000b, 0x800e0000, 0x80e40000,
++    0xa0900004, 0x02000001, 0x80070002, 0x80790000, 0x02000001, 0x80080002,
++    0xa0000003, 0x02000001, 0x800f0003, 0x80e40002, 0x02000001, 0x80010000,
++    0xa0000003, 0x0000002a, 0x0000002b, 0x03000002, 0x80010000, 0x81000000,
++    0xa0000003, 0x02050029, 0x80000000, 0x81000000, 0x02000001, 0x80070000,
++    0x80240001, 0x0300000b, 0x80070000, 0x80240000, 0xa0240004, 0x0200000f,
++    0x80010001, 0x80000000, 0x0200000f, 0x80020001, 0x80550000, 0x0200000f,
++    0x80040001, 0x80aa0000, 0x03000005, 0x80070000, 0x80240001, 0xa024000a,
++    0x0200000e, 0x80010001, 0x80000000, 0x0200000e, 0x80020001, 0x80550000,
++    0x0200000e, 0x80040001, 0x80aa0000, 0x03000005, 0x80070000, 0x80240001,
++    0xa0000000, 0x0300000b, 0x80080000, 0x80550000, 0x80aa0000, 0x0300000b,
++    0x80080000, 0x80000000, 0x80ff0000, 0x03000002, 0x80010001, 0xa0550000,
++    0xa1000000, 0x0300000b, 0x80010001, 0x80000001, 0xa000000b, 0x03000002,
++    0x80020001, 0x80ff0000, 0xa1000000, 0x02000006, 0x80040001, 0x80000001,
++    0x03000005, 0x80020001, 0x81550001, 0x80aa0001, 0x03000005, 0x80020001,
++    0x80550001, 0xa000000c, 0x0200000e, 0x80020001, 0x80550001, 0x02000001,
++    0x80020001, 0x81550001, 0x03000002, 0x80020001, 0x80550001, 0xa0000003,
++    0x03000005, 0x80010001, 0x80000001, 0x80550001, 0x03000002, 0x80010001,
++    0xa0000000, 0x80000001, 0x03000002, 0x80020001, 0xa0000000, 0x81ff0000,
++    0x04000058, 0x80020001, 0x80550001, 0xa0000002, 0xa0000003, 0x02000006,
++    0x80080000, 0x80ff0000, 0x03000005, 0x80080000, 0x80000001, 0x80ff0000,
++    0x04000058, 0x80080000, 0x81550001, 0xa0000003, 0x80ff0000, 0x03000005,
++    0x80070000, 0x80240000, 0x80ff0000, 0x02000001, 0x80080000, 0xa0000003,
++    0x02000001, 0x800f0003, 0x80e40000, 0x0000002a, 0x0000002b, 0x0000002a,
++    0x0000002b, 0x02000001, 0x800f0800, 0x80e40003, 0x0000ffff,
++};
++
++} // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/bytecode/picture_copy.h b/src/d3d9/hdr/bytecode/picture_copy.h
+new file mode 100644
+index 0000000..441e095
+--- /dev/null
++++ b/src/d3d9/hdr/bytecode/picture_copy.h
+@@ -0,0 +1,16 @@
++#pragma once
++
++#include <windows.h>
++
++// Generated from ../picture_copy.hlsl by ../compile_shaders.sh; do not edit.
++namespace novafix::d3d9::hdr::bytecode {
++
++inline constexpr DWORD kPictureCopy[] = {
++    0xffff0300, 0x05000051, 0xa00f0000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x0200001f, 0x80000005, 0x90030000, 0x0200001f, 0x90000000,
++    0xa00f0800, 0x03000042, 0x800f0000, 0x90040000, 0xa0e40800, 0x02000001,
++    0x80170000, 0x80240000, 0x02000001, 0x80080000, 0xa0000000, 0x02000001,
++    0x800f0800, 0x80e40000, 0x0000ffff,
++};
++
++} // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/bytecode/sun_shaft_composite.h b/src/d3d9/hdr/bytecode/sun_shaft_composite.h
+new file mode 100644
+index 0000000..1e40a73
+--- /dev/null
++++ b/src/d3d9/hdr/bytecode/sun_shaft_composite.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include <windows.h>
++
++// Generated from ../sun_shaft_composite.hlsl by ../compile_shaders.sh; do not edit.
++namespace novafix::d3d9::hdr::bytecode {
++
++inline constexpr DWORD kSunShaftComposite[] = {
++    0xffff0300, 0x05000051, 0xa00f0001, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0002, 0x3f800000, 0x3f800000, 0x3f800000,
++    0x00000000, 0x0200001f, 0x80000005, 0x90030000, 0x0200001f, 0x80010005,
++    0x90030001, 0x0200001f, 0x90000000, 0xa00f0800, 0x0200001f, 0x90000000,
++    0xa00f0801, 0x03000042, 0x800f0000, 0x90040000, 0xa0e40800, 0x0300000b,
++    0x80070000, 0x80240000, 0xa0240001, 0x03000042, 0x800f0001, 0x90040001,
++    0xa0e40801, 0x02000001, 0x80170001, 0x80240001, 0x03000005, 0x80070001,
++    0xa0000000, 0x80240001, 0x02000001, 0x80170002, 0x80240000, 0x03000002,
++    0x80070002, 0x81240002, 0xa0240002, 0x03000005, 0x80070001, 0x80240001,
++    0x80240002, 0x03000002, 0x80070000, 0x80240000, 0x80240001, 0x02000001,
++    0x80080000, 0xa0000002, 0x02000001, 0x800f0800, 0x80e40000, 0x0000ffff,
++};
++
++} // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/bytecode/zero.h b/src/d3d9/hdr/bytecode/zero.h
+new file mode 100644
+index 0000000..d4ae522
+--- /dev/null
++++ b/src/d3d9/hdr/bytecode/zero.h
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include <windows.h>
++
++// Generated from ../zero.hlsl by ../compile_shaders.sh; do not edit.
++namespace novafix::d3d9::hdr::bytecode {
++
++inline constexpr DWORD kZero[] = {
++    0xffff0300, 0x05000051, 0xa00f0000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x02000001, 0x800f0800, 0xa0e40000, 0x0000ffff,
++};
++
++} // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/color_grade.hlsl b/src/d3d9/hdr/color_grade.hlsl
+new file mode 100644
+index 0000000..7c3717d
+--- /dev/null
++++ b/src/d3d9/hdr/color_grade.hlsl
+@@ -0,0 +1,39 @@
++// Replaces XIII's grading and vignette pass. The grade is a 256-entry table per
++// channel, which cannot be indexed past white: values up to white use it (with
++// interpolation between entries, so FP16 input does not band), and values above
++// white scale its last entry.
++sampler2D sceneMap : register(s0);
++sampler2D gradeTable : register(s1);
++float4 vignette : register(c0); // size, exponent, strength, mode
++
++float3 Grade(float3 color) {
++    const float3 position = color * 255;
++    const float3 low = floor(position);
++    const float3 blend = position - low;
++    const float3 a = (low + 0.5) / 256;
++    const float3 b = (min(low + 1, 255) + 0.5) / 256;
++    const float3 first = float3(
++        tex2Dlod(gradeTable, float4(a.r, 0.5, 0, 0)).r,
++        tex2Dlod(gradeTable, float4(a.g, 0.5, 0, 0)).g,
++        tex2Dlod(gradeTable, float4(a.b, 0.5, 0, 0)).b);
++    const float3 second = float3(
++        tex2Dlod(gradeTable, float4(b.r, 0.5, 0, 0)).r,
++        tex2Dlod(gradeTable, float4(b.g, 0.5, 0, 0)).g,
++        tex2Dlod(gradeTable, float4(b.b, 0.5, 0, 0)).b);
++    return lerp(first, second, blend);
++}
++
++float4 main(float2 uv : TEXCOORD0, float2 centered : TEXCOORD1) : COLOR {
++    const float4 source = tex2D(sceneMap, uv);
++    const float3 scene = max(source.rgb, 0);
++    const float3 base = min(scene, 1);
++    const float3 graded = Grade(base);
++    const float edge = saturate(2 * saturate(dot(centered, centered) + vignette.x - 1));
++    const float keep = pow(abs(1 - edge * vignette.z), vignette.y);
++    // The game selects one of two vignettes by the integer part of w.
++    const float3 darkened = keep * graded + (1 - keep) * graded * graded * graded;
++    const float3 brightened = graded + (1 - keep);
++    const float3 result = abs(vignette.w) < 1 ? darkened : brightened;
++    // The original writes alpha 1; nothing after this pass reads it.
++    return float4(result * (1 + scene - base), source.a);
++}
+diff --git a/src/d3d9/hdr/compile_shader.c b/src/d3d9/hdr/compile_shader.c
+new file mode 100644
+index 0000000..7f96a7e
+--- /dev/null
++++ b/src/d3d9/hdr/compile_shader.c
+@@ -0,0 +1,64 @@
++/* compile_shader.exe NAME: NAME.hlsl -> bytecode/NAME.h (see compile_shaders.sh) */
++#include <windows.h>
++#include <d3dcompiler.h>
++#include <ctype.h>
++#include <stdio.h>
++
++int main(int argc, char** argv) {
++    static char source[65536];
++    char path[260];
++    ID3DBlob* code = NULL;
++    ID3DBlob* messages = NULL;
++    if (argc != 2) return 2;
++
++    snprintf(path, sizeof(path), "%s.hlsl", argv[1]);
++    FILE* const input = fopen(path, "rb");
++    if (!input) return 2;
++    const size_t size = fread(source, 1, sizeof(source), input);
++    fclose(input);
++    const HRESULT result = D3DCompile(
++        source, size, path, NULL, NULL, "main", "ps_3_0",
++        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &messages);
++    if (messages) {
++        fprintf(stderr, "%s", (char*)messages->lpVtbl->GetBufferPointer(messages));
++    }
++    if (FAILED(result)) return 1;
++
++    snprintf(path, sizeof(path), "bytecode/%s.h", argv[1]);
++    FILE* const output = fopen(path, "wb");
++    if (!output) return 2;
++    fprintf(output,
++            "#pragma once\n\n#include <windows.h>\n\n"
++            "// Generated from ../%s.hlsl by ../compile_shaders.sh; do not edit.\n"
++            "namespace novafix::d3d9::hdr::bytecode {\n\n"
++            "inline constexpr DWORD k", argv[1]);
++    int upper = 1;
++    for (const char* c = argv[1]; *c; ++c) {
++        if (*c == '_') upper = 1;
++        else {
++            fputc(upper ? toupper(*c) : *c, output);
++            upper = 0;
++        }
++    }
++    fprintf(output, "[] = {");
++
++    const DWORD* const tokens = (const DWORD*)code->lpVtbl->GetBufferPointer(code);
++    const size_t count = code->lpVtbl->GetBufferSize(code) / sizeof(DWORD);
++    size_t written = 0;
++    for (size_t i = 0; i < count;) {
++        const DWORD token = tokens[i];
++        size_t length = 1; /* the version token and the end token */
++        if (i && token != 0xFFFF) {
++            if ((token & 0xFFFF) == 0xFFFE) { /* comment: names, compiler */
++                i += 1 + ((token >> 16) & 0x7FFF);
++                continue;
++            }
++            length += (token >> 24) & 15;
++        }
++        for (; length; --length, ++i, ++written) {
++            fprintf(output, "%s0x%08lx,", written % 6 ? " " : "\n    ", tokens[i]);
++        }
++    }
++    fprintf(output, "\n};\n\n} // namespace novafix::d3d9::hdr::bytecode\n");
++    return fclose(output) ? 2 : 0;
++}
+diff --git a/src/d3d9/hdr/compile_shaders.sh b/src/d3d9/hdr/compile_shaders.sh
+new file mode 100755
+index 0000000..e71f2af
+--- /dev/null
++++ b/src/d3d9/hdr/compile_shaders.sh
+@@ -0,0 +1,16 @@
++#!/bin/sh
++# Rebuilds bytecode/*.h from the .hlsl files here. Needs mingw-w64 and Wine; on
++# Windows, compile compile_shader.c with any compiler and run it once per file.
++# The compiler is D3DCompile from d3dcompiler_47.dll, /T ps_3_0 /E main /O3. The
++# committed files were made with the one in Wine 11.23; another version may
++# order instructions differently.
++set -eu
++cd "$(dirname "$0")"
++tool=$(mktemp -d)
++trap 'rm -rf "$tool"' EXIT
++x86_64-w64-mingw32-gcc -O1 compile_shader.c -o "$tool/compile_shader.exe" -ld3dcompiler_47
++mkdir -p bytecode
++for source in *.hlsl; do
++    WINEDEBUG=${WINEDEBUG:--all} wine "$tool/compile_shader.exe" "${source%.hlsl}"
++    echo "bytecode/${source%.hlsl}.h"
++done
+diff --git a/src/d3d9/hdr/display_luminance.cpp b/src/d3d9/hdr/display_luminance.cpp
+new file mode 100644
+index 0000000..2571431
+--- /dev/null
++++ b/src/d3d9/hdr/display_luminance.cpp
+@@ -0,0 +1,59 @@
++#include "d3d9/hdr/display_luminance.h"
++
++#include <dxgi1_6.h>
++
++namespace novafix::d3d9::hdr {
++namespace {
++
++// DXVK answers with this when the monitor's EDID holds no luminance
++constexpr float kDxvkPlaceholderPeak = 1499.0f;
++
++template <typename T>
++void Release(T*& object) {
++    if (object) object->Release();
++    object = nullptr;
++}
++
++} // namespace
++
++DisplayLuminance ReadDisplayLuminance(HWND window) {
++    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
++    DisplayLuminance result{};
++    const HMODULE library = LoadLibraryW(L"dxgi.dll");
++    if (!library) return result;
++    const auto create = reinterpret_cast<CreateFactoryFn>(
++        GetProcAddress(library, "CreateDXGIFactory1"));
++    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY);
++    IDXGIFactory1* factory{};
++    if (create && SUCCEEDED(create(__uuidof(IDXGIFactory1),
++                                   reinterpret_cast<void**>(&factory)))) {
++        IDXGIAdapter1* adapter{};
++        for (UINT a = 0; SUCCEEDED(factory->EnumAdapters1(a, &adapter)); ++a) {
++            IDXGIOutput* output{};
++            for (UINT o = 0; SUCCEEDED(adapter->EnumOutputs(o, &output)); ++o) {
++                IDXGIOutput6* output6{};
++                DXGI_OUTPUT_DESC1 description{};
++                if (SUCCEEDED(output->QueryInterface(
++                        __uuidof(IDXGIOutput6),
++                        reinterpret_cast<void**>(&output6))) &&
++                    SUCCEEDED(output6->GetDesc1(&description)) &&
++                    description.Monitor == monitor) {
++                    result.hdr = description.ColorSpace ==
++                                 DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
++                    if (description.MaxLuminance != kDxvkPlaceholderPeak) {
++                        result.peak = description.MaxLuminance;
++                        result.fullScreen = description.MaxFullFrameLuminance;
++                    }
++                }
++                Release(output6);
++                Release(output);
++            }
++            Release(adapter);
++        }
++        Release(factory);
++    }
++    FreeLibrary(library);
++    return result;
++}
++
++} // namespace novafix::d3d9::hdr
+diff --git a/src/d3d9/hdr/display_luminance.h b/src/d3d9/hdr/display_luminance.h
+new file mode 100644
+index 0000000..065292e
+--- /dev/null
++++ b/src/d3d9/hdr/display_luminance.h
+@@ -0,0 +1,16 @@
++#pragma once
++
++#include <windows.h>
++
++namespace novafix::d3d9::hdr {
++
++struct DisplayLuminance {
++    bool hdr{};         // the display is in HDR mode now
++    float peak{};       // small area, nits; 0 when the display does not say
++    float fullScreen{}; // whole screen lit
++};
++
++// What the monitor showing `window` reports about itself, through DXGI.
++DisplayLuminance ReadDisplayLuminance(HWND window);
++
++} // namespace novafix::d3d9::hdr
+diff --git a/src/d3d9/hdr/glare_composite.hlsl b/src/d3d9/hdr/glare_composite.hlsl
+new file mode 100644
+index 0000000..b79b6ba
+--- /dev/null
++++ b/src/d3d9/hdr/glare_composite.hlsl
+@@ -0,0 +1,21 @@
++// Replaces XIII's bloom composite. The game multiplies the scene back up by
++// 1 / 0.75 and screen-blends six blurred copies over it, clamping both. Same
++// result up to white; whatever the scene holds above white now passes through.
++sampler2D sceneMap : register(s0);
++sampler2D glare0 : register(s1);
++sampler2D glare1 : register(s2);
++sampler2D glare2 : register(s3);
++sampler2D glare3 : register(s4);
++sampler2D glare4 : register(s5);
++sampler2D glare5 : register(s6);
++float4 colorScale : register(c0);
++float4 blendFactor : register(c1);
++
++float4 main(float2 uv : TEXCOORD0) : COLOR {
++    const float4 glare = saturate(
++        (tex2D(glare0, uv) + tex2D(glare1, uv) + tex2D(glare2, uv) +
++         tex2D(glare3, uv) + tex2D(glare4, uv) + tex2D(glare5, uv)) *
++        blendFactor.x);
++    const float4 scene = max(tex2D(sceneMap, uv) * colorScale.x, 0);
++    return scene + glare * (1 - saturate(scene));
++}
+diff --git a/src/d3d9/hdr/hdr_pipeline.cpp b/src/d3d9/hdr/hdr_pipeline.cpp
+new file mode 100644
+index 0000000..2085bf0
+--- /dev/null
++++ b/src/d3d9/hdr/hdr_pipeline.cpp
+@@ -0,0 +1,1072 @@
++#include "d3d9/hdr/hdr_pipeline.h"
++
++#include "compat/compatibility.h"
++#include "compat/platform.h"
++#include "d3d9/hdr/bytecode/one.h"
++#include "d3d9/hdr/bytecode/output.h"
++#include "d3d9/hdr/bytecode/picture_copy.h"
++#include "d3d9/hdr/bytecode/zero.h"
++#include "d3d9/hdr/display_luminance.h"
++#include "d3d9/hdr/hdr_shaders.h"
++#include "diagnostics/log.h"
++#include "game/core/game_profile.h"
++#include "patch/memory_access.h"
++#include "settings/graphics_settings.h"
++
++#include <windows.h>
++#include <d3d9.h>
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <span>
++#include <utility>
++#include <vector>
++
++namespace novafix::d3d9::hdr {
++namespace {
++
++constexpr D3DFORMAT kFp16 = D3DFMT_A16B16G16R16F;
++constexpr float kScRgbNits = 80.0f; // scRGB 1.0
++
++// ---- DXVK's D3D9 extensions, declared from its public d3d9_interfaces.h ----
++
++struct DxvkExtInterface : IUnknown {
++    virtual void STDMETHODCALLTYPE UnlockAdditionalFormats() = 0;
++};
++struct DxvkExtSwapchain : IUnknown {
++    virtual BOOL STDMETHODCALLTYPE CheckColorSpaceSupport(int colorSpace) = 0;
++    virtual HRESULT STDMETHODCALLTYPE SetColorSpace(int colorSpace) = 0;
++    virtual HRESULT STDMETHODCALLTYPE SetHDRMetaData(const void* metadata) = 0;
++};
++constexpr GUID kDxvkExtInterface{
++    0x65b55086, 0xe3e3, 0x4c3e, {0xb3, 0xa0, 0x86, 0x81, 0x5c, 0xce, 0x2c, 0x4c}};
++constexpr GUID kDxvkExtSwapchain{
++    0x13776e93, 0x4aa9, 0x430a, {0xa4, 0xec, 0xfe, 0x9e, 0x28, 0x11, 0x81, 0xd5}};
++constexpr int kVkColorSpaceSrgbNonlinear = 0;
++constexpr int kVkColorSpaceScRgbLinear = 1000104002;
++
++struct VkHdrMetadata { // VkHdrMetadataEXT
++    int type{1000105000};
++    const void* next{};
++    float red[2]{0.640f, 0.330f};
++    float green[2]{0.300f, 0.600f};
++    float blue[2]{0.150f, 0.060f};
++    float white[2]{0.3127f, 0.3290f};
++    float maxLuminance{};
++    float minLuminance{};
++    float maxContentLightLevel{};
++    float maxFrameAverageLightLevel{};
++};
++
++// ---- The device's own functions, below every hook ----
++
++enum Slot : std::size_t {
++    kGetSwapChain = 14, kGetBackBuffer = 18, kCreateTexture = 23,
++    kCreateRenderTarget = 28, kStretchRect = 34, kSetRenderTarget = 37,
++    kGetRenderTarget = 38, kSetDepthStencilSurface = 39,
++    kGetDepthStencilSurface = 40, kClear = 43, kSetRenderState = 57,
++    kGetRenderState = 58, kCreateStateBlock = 59, kGetTexture = 64,
++    kSetTexture = 65, kSetSamplerState = 69, kDrawPrimitive = 81,
++    kDrawIndexedPrimitive = 82, kDrawPrimitiveUp = 83,
++    kDrawIndexedPrimitiveUp = 84, kSetFvf = 89, kSetVertexShader = 92,
++    kCreatePixelShader = 106, kSetPixelShader = 107, kGetPixelShader = 108,
++    kSetPixelShaderConstantF = 109, kSlotCount = 119,
++};
++
++void** g_table{};
++std::array<void*, kSlotCount> g_raw{};
++
++template <typename... Args>
++__forceinline HRESULT Raw(IDirect3DDevice9* device, Slot slot, Args... args) {
++    return reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(
++        IDirect3DDevice9*, Args...)>(g_raw[slot])(device, args...);
++}
++
++template <typename T>
++void Release(T*& object) {
++    if (object) object->Release();
++    object = nullptr;
++}
++
++// ---- State ----
++
++std::atomic<Status> g_status{Status::Off};
++std::atomic<float> g_reportedPeak{};
++bool g_supported{};
++bool g_backBufferIsFp16{};
++IDirect3DDevice9* g_device{};
++
++// Created on first use, dropped before a reset. Every one of them holds a
++// reference on the device, which OwnedReferences has to account for.
++struct Objects {
++    IDirect3DTexture9* picture{};  // HUD-less FP16 picture of this frame
++    IDirect3DTexture9* snapshot{}; // both layers, as the game last copied them
++    IDirect3DTexture9* scratch{};
++    IDirect3DStateBlock9* state{};
++    IDirect3DPixelShader9* copyShader{};
++    IDirect3DPixelShader9* outputShader{};
++    IDirect3DPixelShader9* zeroShader{};
++    IDirect3DPixelShader9* oneShader{};
++} g_objects;
++
++ULONG OwnedReferences() {
++    ULONG count = 0;
++    for (const void* object :
++         {static_cast<const void*>(g_objects.picture),
++          static_cast<const void*>(g_objects.snapshot),
++          static_cast<const void*>(g_objects.scratch),
++          static_cast<const void*>(g_objects.state),
++          static_cast<const void*>(g_objects.copyShader),
++          static_cast<const void*>(g_objects.outputShader),
++          static_cast<const void*>(g_objects.zeroShader),
++          static_cast<const void*>(g_objects.oneShader)}) {
++        count += object != nullptr;
++    }
++    return count;
++}
++
++void ReleaseObjects() {
++    Release(g_objects.picture);
++    Release(g_objects.snapshot);
++    Release(g_objects.scratch);
++    Release(g_objects.state);
++    Release(g_objects.copyShader);
++    Release(g_objects.outputShader);
++    Release(g_objects.zeroShader);
++    Release(g_objects.oneShader);
++}
++
++// The game makes its presentation-side targets first, then the screen-size R32F
++// depth target, then the scene's own. Only the latter are promoted.
++UINT g_sceneWidth{};
++UINT g_sceneHeight{};
++
++// Surfaces are only compared, never dereferenced, once their draw is done.
++IDirect3DSurface9* g_hudSurface{};   // where the game draws its HUD
++IDirect3DSurface9* g_snapshotOf{};   // the 8-bit copy g_objects.snapshot stands for
++IDirect3DSurface9* g_finalSurface{}; // what it last copied to the back buffer
++bool g_hasPicture{};                 // g_objects.picture belongs to this frame
++bool g_hudDrawn{};                   // something is on the HUD layer
++bool g_colorSpaceSet{};
++float g_metadataPeak{};
++float g_metadataPaper{};
++
++bool g_targetIsHudSurface{};
++bool g_targetIsHud{}; // and there is a picture under it
++bool g_targetIsFp16{};
++bool g_overlayRedirected{};
++thread_local bool g_internal{}; // our own draws
++
++struct BlendStates {
++    DWORD enable{};
++    DWORD source{};
++    DWORD destination{};
++    DWORD operation{D3DBLENDOP_ADD};
++    DWORD separate{};
++    DWORD sourceAlpha{};
++    DWORD destinationAlpha{};
++    DWORD operationAlpha{};
++    DWORD writeMask{};
++};
++BlendStates g_blend{};     // what the game asked for
++bool g_coverageDirty{};    // it changed since coverage was last set up
++bool g_coverageApplied{};  // the device's alpha states are ours
++
++constexpr DWORD kAllChannels = 15u;
++
++DWORD ReadState(IDirect3DDevice9* device, D3DRENDERSTATETYPE state) {
++    DWORD value = 0;
++    Raw(device, kGetRenderState, state, &value);
++    return value;
++}
++
++void WriteState(IDirect3DDevice9* device, D3DRENDERSTATETYPE state, DWORD value) {
++    Raw(device, kSetRenderState, state, value);
++}
++
++DWORD* TrackedState(D3DRENDERSTATETYPE state) {
++    switch (state) {
++    case D3DRS_ALPHABLENDENABLE: return &g_blend.enable;
++    case D3DRS_SRCBLEND: return &g_blend.source;
++    case D3DRS_DESTBLEND: return &g_blend.destination;
++    case D3DRS_BLENDOP: return &g_blend.operation;
++    case D3DRS_SEPARATEALPHABLENDENABLE: return &g_blend.separate;
++    case D3DRS_SRCBLENDALPHA: return &g_blend.sourceAlpha;
++    case D3DRS_DESTBLENDALPHA: return &g_blend.destinationAlpha;
++    case D3DRS_BLENDOPALPHA: return &g_blend.operationAlpha;
++    case D3DRS_COLORWRITEENABLE: return &g_blend.writeMask;
++    default: return nullptr;
++    }
++}
++
++constexpr std::array kTrackedStates{
++    D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
++    D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA,
++    D3DRS_BLENDOPALPHA, D3DRS_COLORWRITEENABLE};
++
++void ReadBlendStates(IDirect3DDevice9* device) {
++    for (const D3DRENDERSTATETYPE state : kTrackedStates) {
++        *TrackedState(state) = ReadState(device, state);
++    }
++    g_coverageDirty = true;
++}
++
++// Makes the HUD surface's alpha accumulate coverage: 1 - what still shows of
++// the picture underneath. Colour blending is left exactly as the game set it.
++void ApplyCoverageStates(IDirect3DDevice9* device) {
++    if (!g_coverageDirty) return;
++    g_coverageDirty = false;
++    g_coverageApplied = true;
++    // XIII's HUD blends with INVSRCALPHA, ONE or INVBLENDFACTOR (a cross-fade),
++    // added or subtracted. Any other pair would still give the original's result
++    // up to white, only what lies above white behind it would be off.
++    DWORD source = D3DBLEND_ONE;
++    DWORD destination = D3DBLEND_INVSRCALPHA;
++    if (g_blend.destination == D3DBLEND_ONE) {
++        source = D3DBLEND_ZERO; // more or less light covers nothing
++        destination = D3DBLEND_ONE;
++    } else if (g_blend.destination == D3DBLEND_INVBLENDFACTOR) {
++        source = D3DBLEND_BLENDFACTOR;
++        destination = D3DBLEND_INVBLENDFACTOR;
++    }
++    WriteState(device, D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
++    WriteState(device, D3DRS_SRCBLENDALPHA, source);
++    WriteState(device, D3DRS_DESTBLENDALPHA, destination);
++    WriteState(device, D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
++    WriteState(device, D3DRS_COLORWRITEENABLE,
++               g_blend.writeMask & 7u ? g_blend.writeMask | D3DCOLORWRITEENABLE_ALPHA
++                                      : g_blend.writeMask);
++}
++
++void RestoreCoverageStates(IDirect3DDevice9* device) {
++    if (!g_coverageApplied) return;
++    g_coverageApplied = false;
++    WriteState(device, D3DRS_SEPARATEALPHABLENDENABLE, g_blend.separate);
++    WriteState(device, D3DRS_SRCBLENDALPHA, g_blend.sourceAlpha);
++    WriteState(device, D3DRS_DESTBLENDALPHA, g_blend.destinationAlpha);
++    WriteState(device, D3DRS_BLENDOPALPHA, g_blend.operationAlpha);
++    WriteState(device, D3DRS_COLORWRITEENABLE, g_blend.writeMask);
++}
++
++bool Describe(IDirect3DSurface9* surface, D3DSURFACE_DESC& description) {
++    return surface && SUCCEEDED(surface->GetDesc(&description));
++}
++
++bool SceneSized(const D3DSURFACE_DESC& description) {
++    return g_sceneWidth && description.Width == g_sceneWidth &&
++           description.Height == g_sceneHeight;
++}
++
++bool IsPicture(const D3DSURFACE_DESC& description) {
++    return description.Format == kFp16 && SceneSized(description) &&
++           description.MultiSampleType == D3DMULTISAMPLE_NONE;
++}
++
++bool IsHudCandidate(const D3DSURFACE_DESC& description) {
++    return description.Format == D3DFMT_A8R8G8B8 && SceneSized(description) &&
++           description.MultiSampleType == D3DMULTISAMPLE_NONE;
++}
++
++void NoteTarget(IDirect3DDevice9* device, IDirect3DSurface9* surface) {
++    D3DSURFACE_DESC description{};
++    g_targetIsFp16 = Describe(surface, description) && description.Format == kFp16;
++    g_targetIsHudSurface = surface && surface == g_hudSurface;
++    const bool hud = g_targetIsHudSurface && g_hasPicture;
++    if (g_targetIsHud && !hud) RestoreCoverageStates(device);
++    g_targetIsHud = hud;
++    if (!g_coverageApplied) ReadBlendStates(device);
++}
++
++template <std::size_t N>
++IDirect3DPixelShader9* Shader(IDirect3DDevice9* device,
++                              IDirect3DPixelShader9*& shader,
++                              const DWORD (&bytecode)[N]) {
++    if (!shader) {
++        const HRESULT result = Raw(device, kCreatePixelShader, &bytecode[0], &shader);
++        if (FAILED(result)) {
++            LogError("HDR: internal shader creation failed: 0x%08lX",
++                     static_cast<unsigned long>(result));
++            shader = nullptr;
++        }
++    }
++    return shader;
++}
++
++IDirect3DTexture9* Fp16Texture(IDirect3DDevice9* device,
++                               IDirect3DTexture9*& texture, UINT width,
++                               UINT height) {
++    if (texture) {
++        D3DSURFACE_DESC description{};
++        texture->GetLevelDesc(0, &description);
++        if (description.Width != width || description.Height != height) {
++            Release(texture);
++        }
++    }
++    if (!texture) {
++        const HRESULT result = Raw(
++            device, kCreateTexture, width, height, 1u,
++            static_cast<DWORD>(D3DUSAGE_RENDERTARGET), kFp16, D3DPOOL_DEFAULT,
++            &texture, static_cast<HANDLE*>(nullptr));
++        if (FAILED(result)) {
++            LogError("HDR: %ux%u FP16 texture failed: 0x%08lX", width, height,
++                     static_cast<unsigned long>(result));
++            texture = nullptr;
++        }
++    }
++    return texture;
++}
++
++IDirect3DTexture9* TextureOf(IDirect3DSurface9* surface) {
++    void* texture = nullptr;
++    return surface && SUCCEEDED(surface->GetContainer(
++                          IID_IDirect3DTexture9, &texture))
++        ? static_cast<IDirect3DTexture9*>(texture) : nullptr;
++}
++
++// Draws one full-target triangle strip and puts every state back.
++bool DrawQuad(IDirect3DDevice9* device, IDirect3DSurface9* target,
++              IDirect3DPixelShader9* shader,
++              std::span<IDirect3DTexture9* const> textures,
++              std::span<const float> constants) {
++    D3DSURFACE_DESC description{};
++    if (!shader || !Describe(target, description)) return false;
++    if (!g_objects.state) {
++        if (FAILED(Raw(device, kCreateStateBlock, D3DSBT_ALL, &g_objects.state))) {
++            g_objects.state = nullptr;
++            return false;
++        }
++    } else if (FAILED(g_objects.state->Capture())) {
++        return false;
++    }
++    IDirect3DSurface9* oldTarget{};
++    IDirect3DSurface9* oldDepth{};
++    Raw(device, kGetRenderTarget, DWORD{0}, &oldTarget);
++    Raw(device, kGetDepthStencilSurface, &oldDepth);
++
++    Raw(device, kSetRenderTarget, DWORD{0}, target);
++    Raw(device, kSetDepthStencilSurface, static_cast<IDirect3DSurface9*>(nullptr));
++    constexpr std::pair<D3DRENDERSTATETYPE, DWORD> kStates[]{
++        {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE},
++        {D3DRS_ZENABLE, FALSE},          {D3DRS_STENCILENABLE, FALSE},
++        {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_CULLMODE, D3DCULL_NONE},
++        {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_FOGENABLE, FALSE},
++        {D3DRS_SRGBWRITEENABLE, FALSE},  {D3DRS_CLIPPLANEENABLE, 0},
++        {D3DRS_COLORWRITEENABLE, kAllChannels}};
++    for (const auto& [state, value] : kStates) WriteState(device, state, value);
++    for (DWORD i = 0; i < textures.size(); ++i) {
++        Raw(device, kSetTexture, i,
++            static_cast<IDirect3DBaseTexture9*>(textures[i]));
++        constexpr std::pair<D3DSAMPLERSTATETYPE, DWORD> kSampler[]{
++            {D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MAGFILTER, D3DTEXF_POINT},
++            {D3DSAMP_MIPFILTER, D3DTEXF_NONE},  {D3DSAMP_SRGBTEXTURE, FALSE},
++            {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP},
++            {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}};
++        for (const auto& [state, value] : kSampler) {
++            Raw(device, kSetSamplerState, i, state, value);
++        }
++    }
++    Raw(device, kSetVertexShader, static_cast<IDirect3DVertexShader9*>(nullptr));
++    Raw(device, kSetFvf, static_cast<DWORD>(D3DFVF_XYZRHW | D3DFVF_TEX1));
++    Raw(device, kSetPixelShader, shader);
++    if (!constants.empty()) {
++        Raw(device, kSetPixelShaderConstantF, 0u, constants.data(),
++            static_cast<UINT>(constants.size() / 4u));
++    }
++    const float right = static_cast<float>(description.Width) - 0.5f;
++    const float bottom = static_cast<float>(description.Height) - 0.5f;
++    const float vertices[4][6]{
++        {-0.5f, -0.5f, 0, 1, 0, 0}, {right, -0.5f, 0, 1, 1, 0},
++        {-0.5f, bottom, 0, 1, 0, 1}, {right, bottom, 0, 1, 1, 1}};
++    const HRESULT result = Raw(
++        device, kDrawPrimitiveUp, D3DPT_TRIANGLESTRIP, 2u,
++        static_cast<const void*>(vertices), static_cast<UINT>(sizeof(vertices[0])));
++
++    Raw(device, kSetRenderTarget, DWORD{0}, oldTarget);
++    Raw(device, kSetDepthStencilSurface, oldDepth);
++    g_objects.state->Apply();
++    Release(oldTarget);
++    Release(oldDepth);
++    return SUCCEEDED(result);
++}
++
++// HUD brightness is a factor on light; the layers mix in gamma space.
++float HudGain(const settings::GraphicsSettings& settings) {
++    return std::pow(settings.hdrHudBrightness / settings.hdrPaperWhite,
++                    1.0f / 2.2f);
++}
++
++// output.hlsl, mode
++constexpr float kEncodeSdr = 0.0f;
++constexpr float kEncodeScRgb = 1.0f;
++constexpr float kEncodeNothing = 2.0f;
++
++// The picture is complete and the game is about to draw its HUD on `hud`.
++// `source` is null when it is already in g_objects.picture.
++bool BeginHud(IDirect3DDevice9* device, IDirect3DSurface9* source,
++              IDirect3DSurface9* hud) {
++    IDirect3DTexture9* const picture = Fp16Texture(
++        device, g_objects.picture, g_sceneWidth, g_sceneHeight);
++    IDirect3DPixelShader9* const copy = Shader(
++        device, g_objects.copyShader, bytecode::kPictureCopy);
++    if (!picture || !copy) return false;
++    if (source) {
++        IDirect3DSurface9* surface{};
++        picture->GetSurfaceLevel(0, &surface);
++        const HRESULT result = Raw(
++            device, kStretchRect, source, static_cast<const RECT*>(nullptr),
++            surface, static_cast<const RECT*>(nullptr), D3DTEXF_NONE);
++        Release(surface);
++        if (FAILED(result)) return false;
++    }
++    IDirect3DTexture9* const textures[]{picture};
++    if (!DrawQuad(device, hud, copy, textures, {})) return false;
++    g_hudSurface = hud;
++    g_hasPicture = true;
++    g_hudDrawn = false;
++    IDirect3DSurface9* target{};
++    Raw(device, kGetRenderTarget, DWORD{0}, &target);
++    NoteTarget(device, target);
++    Release(target);
++    return true;
++}
++
++// Puts both layers together in `target`, keeping the light above white.
++bool MergeLayers(IDirect3DDevice9* device, IDirect3DSurface9* hud,
++                 IDirect3DTexture9*& target) {
++    IDirect3DTexture9* const merged = Fp16Texture(
++        device, target, g_sceneWidth, g_sceneHeight);
++    IDirect3DTexture9* ui = TextureOf(hud);
++    bool drawn = false;
++    if (merged && ui) {
++        IDirect3DSurface9* surface{};
++        merged->GetSurfaceLevel(0, &surface);
++        const float constants[]{
++            1, 1, HudGain(settings::Active()), 1, kEncodeNothing, 0, 0, 0};
++        IDirect3DTexture9* const layers[]{ui, g_objects.picture};
++        drawn = DrawQuad(device, surface,
++                         Shader(device, g_objects.outputShader, bytecode::kOutput),
++                         layers, constants);
++        Release(surface);
++    }
++    Release(ui);
++    return drawn;
++}
++
++// ---- Presentation ----
++
++DxvkExtSwapchain* OpenSwapchain(IDirect3DDevice9* device) {
++    IDirect3DSwapChain9* chain{};
++    Raw(device, kGetSwapChain, 0u, &chain);
++    void* extension = nullptr;
++    if (chain) chain->QueryInterface(kDxvkExtSwapchain, &extension);
++    Release(chain);
++    return static_cast<DxvkExtSwapchain*>(extension);
++}
++
++DisplayLuminance ReadDisplay(IDirect3DDevice9* device) {
++    D3DDEVICE_CREATION_PARAMETERS creation{};
++    (void)device->GetCreationParameters(&creation);
++    return ReadDisplayLuminance(creation.hFocusWindow);
++}
++
++// Some compositors take scRGB on an SDR display and show it far too bright, so
++// the display itself has to be in HDR mode as well.
++bool TakesHdr(DxvkExtSwapchain* chain, const DisplayLuminance& display) {
++    return display.hdr && chain &&
++           chain->CheckColorSpaceSupport(kVkColorSpaceScRgbLinear);
++}
++
++void UpdateColorSpace(IDirect3DDevice9* device,
++                      const settings::GraphicsSettings& settings) {
++    const bool levelsChanged = g_metadataPeak != settings.hdrPeak ||
++                               g_metadataPaper != settings.hdrPaperWhite;
++    if (g_colorSpaceSet && !levelsChanged) return;
++    DxvkExtSwapchain* const chain = OpenSwapchain(device);
++    if (!g_colorSpaceSet) {
++        g_colorSpaceSet = true;
++        const DisplayLuminance display = ReadDisplay(device);
++        const bool supported = TakesHdr(chain, display);
++        const HRESULT result = supported
++            ? chain->SetColorSpace(kVkColorSpaceScRgbLinear) : E_NOTIMPL;
++        if (SUCCEEDED(result)) {
++            g_status = Status::Hdr;
++            LogInfo("HDR: presenting scRGB, paper white %.0f nits, peak %.0f nits, HUD %.0f nits",
++                static_cast<double>(settings.hdrPaperWhite),
++                static_cast<double>(settings.hdrPeak),
++                static_cast<double>(settings.hdrHudBrightness));
++            g_reportedPeak = display.peak;
++            if (display.peak > 0.0f) {
++                LogInfo("HDR: the display reports %.0f nits peak, %.0f nits full screen",
++                    static_cast<double>(display.peak),
++                    static_cast<double>(display.fullScreen));
++            } else {
++                LogInfo("HDR: the display does not report its peak");
++            }
++        } else {
++            g_status = Status::SdrFallback;
++            if (chain) (void)chain->SetColorSpace(kVkColorSpaceSrgbNonlinear);
++            LogWarning("HDR: refused (supported=%d result=0x%08lX), presenting SDR. %s",
++                       supported, static_cast<unsigned long>(result),
++                       FallbackReason());
++        }
++    }
++    g_metadataPeak = settings.hdrPeak;
++    g_metadataPaper = settings.hdrPaperWhite;
++    if (chain && g_status == Status::Hdr) {
++        VkHdrMetadata metadata{};
++        metadata.maxLuminance = settings.hdrPeak;
++        metadata.maxContentLightLevel = settings.hdrPeak;
++        metadata.maxFrameAverageLightLevel = settings.hdrPaperWhite;
++        (void)chain->SetHDRMetaData(&metadata);
++    }
++    if (chain) chain->Release();
++}
++
++void Present(IDirect3DDevice9* device) {
++    const settings::GraphicsSettings settings = settings::Active();
++    IDirect3DSurface9* backBuffer{};
++    D3DSURFACE_DESC description{};
++    if (FAILED(Raw(device, kGetBackBuffer, 0u, 0u, D3DBACKBUFFER_TYPE_MONO,
++                   &backBuffer)) ||
++        !Describe(backBuffer, description)) {
++        Release(backBuffer);
++        return;
++    }
++    UpdateColorSpace(device, settings);
++
++    IDirect3DTexture9* ui = TextureOf(g_finalSurface);
++    const bool layered = ui && g_hasPicture && g_objects.picture &&
++                         g_finalSurface == g_hudSurface;
++    if (!ui) {
++        // Something other than the usual final copy filled the back buffer
++        ui = Fp16Texture(device, g_objects.scratch, description.Width,
++                         description.Height);
++        IDirect3DSurface9* copy{};
++        if (ui) {
++            ui->AddRef();
++            ui->GetSurfaceLevel(0, &copy);
++            Raw(device, kStretchRect,
++                g_finalSurface ? g_finalSurface : backBuffer,
++                static_cast<const RECT*>(nullptr), copy,
++                static_cast<const RECT*>(nullptr), D3DTEXF_NONE);
++            Release(copy);
++        }
++    }
++    const float paper = settings.hdrPaperWhite / kScRgbNits;
++    const float constants[]{
++        paper, settings.hdrPeak / kScRgbNits, HudGain(settings), layered ? 1.0f : 0.0f,
++        g_status == Status::Hdr ? kEncodeScRgb : kEncodeSdr, 0, 0, 0};
++    IDirect3DTexture9* const textures[]{
++        ui, layered ? g_objects.picture : nullptr};
++    if (ui) {
++        (void)DrawQuad(device, backBuffer,
++                       Shader(device, g_objects.outputShader, bytecode::kOutput),
++                       textures, constants);
++    }
++    Release(ui);
++    Release(backBuffer);
++}
++
++// ---- Hooks ----
++
++bool PromotesTexture(UINT width, UINT height, DWORD usage, D3DFORMAT format,
++                     D3DPOOL pool) {
++    return g_sceneWidth && width == g_sceneWidth && height == g_sceneHeight &&
++           (usage & D3DUSAGE_RENDERTARGET) && format == D3DFMT_A8R8G8B8 &&
++           pool == D3DPOOL_DEFAULT;
++}
++
++HRESULT STDMETHODCALLTYPE CreateTextureHook(
++    IDirect3DDevice9* self, UINT width, UINT height, UINT levels, DWORD usage,
++    D3DFORMAT format, D3DPOOL pool, IDirect3DTexture9** output, HANDLE* shared) {
++    if (self == g_device && PromotesTexture(width, height, usage, format, pool)) {
++        const HRESULT result = Raw(self, kCreateTexture, width, height, levels,
++                                   usage, kFp16, pool, output, shared);
++        Log("HDR: target %ux%u is FP16 (0x%08lX)", width, height,
++            static_cast<unsigned long>(result));
++        if (SUCCEEDED(result)) return result;
++    }
++    const HRESULT result = Raw(self, kCreateTexture, width, height, levels, usage,
++                               format, pool, output, shared);
++    if (SUCCEEDED(result) && self == g_device && format == D3DFMT_R32F && width != height &&
++        width >= 640u && (usage & D3DUSAGE_RENDERTARGET) &&
++        (width != g_sceneWidth || height != g_sceneHeight)) {
++        g_sceneWidth = width;
++        g_sceneHeight = height;
++        Log("HDR: scene size %ux%u", width, height);
++    }
++    return result;
++}
++
++HRESULT STDMETHODCALLTYPE CreateRenderTargetHook(
++    IDirect3DDevice9* self, UINT width, UINT height, D3DFORMAT format,
++    D3DMULTISAMPLE_TYPE samples, DWORD quality, BOOL lockable,
++    IDirect3DSurface9** output, HANDLE* shared) {
++    if (self == g_device && !lockable &&
++        PromotesTexture(width, height, D3DUSAGE_RENDERTARGET, format,
++                                     D3DPOOL_DEFAULT)) {
++        const HRESULT result = Raw(self, kCreateRenderTarget, width, height, kFp16,
++                                   samples, quality, lockable, output, shared);
++        Log("HDR: scene target %ux%u x%u is FP16 (0x%08lX)", width, height,
++            static_cast<unsigned>(samples), static_cast<unsigned long>(result));
++        if (SUCCEEDED(result)) return result;
++    }
++    return Raw(self, kCreateRenderTarget, width, height, format, samples, quality,
++               lockable, output, shared);
++}
++
++HRESULT STDMETHODCALLTYPE StretchRectHook(
++    IDirect3DDevice9* self, IDirect3DSurface9* source, const RECT* sourceRect,
++    IDirect3DSurface9* destination, const RECT* destinationRect,
++    D3DTEXTUREFILTERTYPE filter) {
++    const auto original = [&] {
++        return Raw(self, kStretchRect, source, sourceRect, destination,
++                   destinationRect, filter);
++    };
++    if (self != g_device || g_internal || !source || !destination || sourceRect ||
++        destinationRect) {
++        return original();
++    }
++    D3DSURFACE_DESC from{};
++    D3DSURFACE_DESC to{};
++    if (!Describe(source, from) || !Describe(destination, to)) return original();
++
++    if (IsHudCandidate(to) &&
++        (IsPicture(from) || (destination == g_hudSurface && IsHudCandidate(from)))) {
++        // Pause and Game Over put an older, 8-bit picture back
++        IDirect3DSurface9* snapshot{};
++        if (source == g_snapshotOf) g_objects.snapshot->GetSurfaceLevel(0, &snapshot);
++        g_internal = true;
++        RestoreCoverageStates(self);
++        const bool begun = BeginHud(self, snapshot ? snapshot : source, destination);
++        g_internal = false;
++        Release(snapshot);
++        if (begun) return D3D_OK;
++        g_hasPicture = false;
++        g_targetIsHud = false;
++        return original();
++    }
++    if (destination == g_snapshotOf) g_snapshotOf = nullptr;
++    if (source == g_hudSurface && g_hasPicture && IsHudCandidate(to)) {
++        g_internal = true;
++        const bool merged = MergeLayers(self, source, g_objects.snapshot);
++        g_internal = false;
++        if (merged) g_snapshotOf = destination;
++        return original();
++    }
++    if (to.Format == kFp16 && !SceneSized(from)) return original();
++    IDirect3DSurface9* backBuffer{};
++    Raw(self, kGetBackBuffer, 0u, 0u, D3DBACKBUFFER_TYPE_MONO, &backBuffer);
++    const bool presents = backBuffer == destination && from.Width == to.Width &&
++                          from.Height == to.Height;
++    Release(backBuffer);
++    if (presents) {
++        g_finalSurface = source; // converted at Present, after the overlay
++        return D3D_OK;
++    }
++    return original();
++}
++
++HRESULT STDMETHODCALLTYPE SetRenderTargetHook(
++    IDirect3DDevice9* self, DWORD index, IDirect3DSurface9* surface) {
++    const HRESULT result = Raw(self, kSetRenderTarget, index, surface);
++    if (self == g_device && index == 0 && SUCCEEDED(result) && !g_internal) {
++        if (surface && surface == g_snapshotOf) g_snapshotOf = nullptr;
++        NoteTarget(self, surface);
++    }
++    return result;
++}
++
++HRESULT STDMETHODCALLTYPE ClearHook(
++    IDirect3DDevice9* self, DWORD count, const D3DRECT* rects, DWORD flags,
++    D3DCOLOR color, float depth, DWORD stencil) {
++    // A cleared HUD surface hides the picture
++    if (g_targetIsHud && (flags & D3DCLEAR_TARGET)) color |= 0xFF000000u;
++    return Raw(self, kClear, count, rects, flags, color, depth, stencil);
++}
++
++HRESULT STDMETHODCALLTYPE SetRenderStateHook(
++    IDirect3DDevice9* self, D3DRENDERSTATETYPE state, DWORD value) {
++    if (DWORD* const tracked = TrackedState(state);
++        tracked && !g_internal && self == g_device) {
++        *tracked = value;
++        g_coverageDirty = true;
++        const bool colorOnly = state == D3DRS_ALPHABLENDENABLE ||
++            state == D3DRS_SRCBLEND || state == D3DRS_DESTBLEND ||
++            state == D3DRS_BLENDOP;
++        // The rest is ours until the HUD is done
++        if (g_coverageApplied && !colorOnly) return D3D_OK;
++    }
++    return Raw(self, kSetRenderState, state, value);
++}
++
++HRESULT STDMETHODCALLTYPE CreatePixelShaderHook(
++    IDirect3DDevice9* self, const DWORD* function,
++    IDirect3DPixelShader9** output) {
++    if (self != g_device) {
++        return Raw(self, kCreatePixelShader, function, output);
++    }
++    const std::vector<DWORD> replacement = shaders::Replacement(function);
++    if (!replacement.empty()) {
++        const HRESULT result = Raw(
++            self, kCreatePixelShader, replacement.data(), output);
++        if (SUCCEEDED(result)) return result;
++        LogWarning("HDR: adjusted shader rejected: 0x%08lX",
++                   static_cast<unsigned long>(result));
++    }
++    return Raw(self, kCreatePixelShader, function, output);
++}
++
++// Draws again with one of our shaders, changing only `state`.
++template <typename Draw>
++void Redraw(IDirect3DDevice9* device, IDirect3DPixelShader9* shader,
++            D3DRENDERSTATETYPE state, DWORD value, DWORD restored,
++            const Draw& draw) {
++    if (!shader) return;
++    IDirect3DPixelShader9* previous{};
++    Raw(device, kGetPixelShader, &previous);
++    const DWORD alphaTest = ReadState(device, D3DRS_ALPHATESTENABLE);
++    Raw(device, kSetPixelShader, shader);
++    WriteState(device, state, value);
++    WriteState(device, D3DRS_ALPHATESTENABLE, FALSE);
++    draw();
++    WriteState(device, D3DRS_ALPHATESTENABLE, alphaTest);
++    WriteState(device, state, restored);
++    Raw(device, kSetPixelShader, previous);
++    Release(previous);
++}
++
++// Some draws on the HUD surface are not HUD but pictures: movies, a cross-fade
++// from an older frame, the blurs behind Pause and Game Over and as a battle
++// opens. They sample a render target, or a movie's luma plane. They go into the
++// FP16 picture, at paper white and with what the snapshot holds above it, and
++// the HUD starts anew on top.
++bool SamplesPicture(IDirect3DDevice9* device) {
++    IDirect3DBaseTexture9* texture{};
++    Raw(device, kGetTexture, DWORD{0}, &texture);
++    D3DSURFACE_DESC description{};
++    const bool result = texture && texture->GetType() == D3DRTYPE_TEXTURE &&
++        SUCCEEDED(static_cast<IDirect3DTexture9*>(texture)->GetLevelDesc(
++            0, &description)) &&
++        ((description.Usage & D3DUSAGE_RENDERTARGET) ||
++         description.Format == D3DFMT_L8);
++    Release(texture);
++    return result;
++}
++
++template <typename Draw>
++bool DrawPicture(IDirect3DDevice9* device, const Draw& draw, HRESULT& result) {
++    IDirect3DSurface9* hud{};
++    Raw(device, kGetRenderTarget, DWORD{0}, &hud);
++    RestoreCoverageStates(device);
++    bool ready = Fp16Texture(device, g_objects.picture, g_sceneWidth,
++                             g_sceneHeight) != nullptr;
++    IDirect3DSurface9* target{};
++    if (ready && g_hasPicture && g_hudDrawn) {
++        ready = MergeLayers(device, hud, g_objects.scratch);
++        if (ready) std::swap(g_objects.scratch, g_objects.picture);
++    }
++    if (ready) g_objects.picture->GetSurfaceLevel(0, &target);
++    if (ready && !g_hasPicture) {
++        // No scene this frame: what the surface shows is all there is
++        ready = SUCCEEDED(Raw(
++            device, kStretchRect, hud, static_cast<const RECT*>(nullptr), target,
++            static_cast<const RECT*>(nullptr), D3DTEXF_NONE));
++    }
++    if (ready) {
++        constexpr DWORD kStages = 2u;
++        std::array<IDirect3DBaseTexture9*, kStages> replaced{};
++        for (DWORD stage = 0; stage < kStages && g_snapshotOf; ++stage) {
++            IDirect3DBaseTexture9* bound{};
++            Raw(device, kGetTexture, stage, &bound);
++            IDirect3DSurface9* surface{};
++            if (bound && bound->GetType() == D3DRTYPE_TEXTURE) {
++                static_cast<IDirect3DTexture9*>(bound)->GetSurfaceLevel(0, &surface);
++            }
++            if (surface && surface == g_snapshotOf) {
++                std::swap(replaced[stage], bound);
++                Raw(device, kSetTexture, stage,
++                    static_cast<IDirect3DBaseTexture9*>(g_objects.snapshot));
++            }
++            Release(surface);
++            Release(bound);
++        }
++        D3DVIEWPORT9 viewport{};
++        device->GetViewport(&viewport);
++        Raw(device, kSetRenderTarget, DWORD{0}, target);
++        device->SetViewport(&viewport);
++        result = draw();
++        Raw(device, kSetRenderTarget, DWORD{0}, hud);
++        device->SetViewport(&viewport);
++        for (DWORD stage = 0; stage < kStages; ++stage) {
++            if (replaced[stage]) Raw(device, kSetTexture, stage, replaced[stage]);
++            Release(replaced[stage]);
++        }
++        (void)BeginHud(device, nullptr, hud);
++    }
++    Release(target);
++    Release(hud);
++    return ready;
++}
++
++template <typename Draw>
++__forceinline HRESULT DrawHook(IDirect3DDevice9* device, const Draw& draw) {
++    if (g_internal || device != g_device) return draw();
++    HRESULT result = D3D_OK;
++    if (g_targetIsFp16) {
++        result = draw();
++        // Unlike 8 bits, FP16 keeps what a subtraction leaves below zero
++        if (g_blend.enable && (g_blend.operation == D3DBLENDOP_REVSUBTRACT ||
++                               g_blend.operation == D3DBLENDOP_SUBTRACT)) {
++            g_internal = true;
++            Redraw(device, Shader(device, g_objects.zeroShader, bytecode::kZero),
++                   D3DRS_BLENDOP, D3DBLENDOP_MAX, g_blend.operation, draw);
++            g_internal = false;
++        }
++        return result;
++    }
++    if (g_targetIsHudSurface && (g_blend.writeMask & 7u) && SamplesPicture(device)) {
++        g_internal = true;
++        const bool drawn = DrawPicture(device, draw, result);
++        g_internal = false;
++        if (drawn) return result;
++    }
++    if (!g_targetIsHud) return draw();
++
++    g_hudDrawn = true;
++    ApplyCoverageStates(device);
++    result = draw();
++    if (!g_blend.enable && (g_blend.writeMask & 7u)) {
++        g_internal = true;
++        Redraw(device, Shader(device, g_objects.oneShader, bytecode::kOne),
++               D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALPHA,
++               g_blend.writeMask | D3DCOLORWRITEENABLE_ALPHA, draw);
++        g_internal = false;
++    }
++    return result;
++}
++
++HRESULT STDMETHODCALLTYPE DrawPrimitiveHook(
++    IDirect3DDevice9* self, D3DPRIMITIVETYPE type, UINT start, UINT count) {
++    return DrawHook(self, [&] {
++        return Raw(self, kDrawPrimitive, type, start, count);
++    });
++}
++
++HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveHook(
++    IDirect3DDevice9* self, D3DPRIMITIVETYPE type, INT base, UINT minimum,
++    UINT vertices, UINT start, UINT count) {
++    return DrawHook(self, [&] {
++        return Raw(self, kDrawIndexedPrimitive, type, base, minimum, vertices,
++                   start, count);
++    });
++}
++
++HRESULT STDMETHODCALLTYPE DrawPrimitiveUpHook(
++    IDirect3DDevice9* self, D3DPRIMITIVETYPE type, UINT count, const void* data,
++    UINT stride) {
++    return DrawHook(self, [&] {
++        return Raw(self, kDrawPrimitiveUp, type, count, data, stride);
++    });
++}
++
++HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveUpHook(
++    IDirect3DDevice9* self, D3DPRIMITIVETYPE type, UINT minimum, UINT vertices,
++    UINT count, const void* indices, D3DFORMAT format, const void* data,
++    UINT stride) {
++    return DrawHook(self, [&] {
++        return Raw(self, kDrawIndexedPrimitiveUp, type, minimum, vertices, count,
++                   indices, format, data, stride);
++    });
++}
++
++bool Wanted() {
++    return game::CurrentProfile().title == game::Title::FinalFantasyXIII &&
++           compat::compatibility::AllowsNovaFixChanges() &&
++           settings::Active().hdr;
++}
++
++void ForgetFrame() {
++    g_hudSurface = nullptr;
++    g_snapshotOf = nullptr;
++    g_finalSurface = nullptr;
++    g_hasPicture = false;
++    g_hudDrawn = false;
++    g_targetIsHudSurface = false;
++    g_targetIsHud = false;
++    g_targetIsFp16 = false;
++    g_coverageApplied = false;
++    g_overlayRedirected = false;
++}
++
++} // namespace
++
++void PrepareParameters(IDirect3D9* d3d, D3DPRESENT_PARAMETERS* parameters) {
++    if (!parameters || !Wanted()) return;
++    void* extension = nullptr;
++    if (!d3d || FAILED(d3d->QueryInterface(kDxvkExtInterface, &extension)) ||
++        !extension) {
++        if (g_status.exchange(Status::Unsupported) != Status::Unsupported) {
++            LogWarning("HDR: needs DXVK's D3D9 with colour space support; staying SDR");
++        }
++        g_supported = false;
++        g_backBufferIsFp16 = false;
++        return;
++    }
++    g_supported = true;
++    auto* const dxvk = static_cast<DxvkExtInterface*>(extension);
++    dxvk->UnlockAdditionalFormats();
++    dxvk->Release();
++    // The game first makes a tiny device to look at the hardware
++    if (parameters->BackBufferWidth < 640u) return;
++    parameters->BackBufferFormat = kFp16;
++    parameters->SwapEffect = D3DSWAPEFFECT_DISCARD;
++    g_backBufferIsFp16 = true;
++}
++
++void PrepareParameters(IDirect3DDevice9* device,
++                       D3DPRESENT_PARAMETERS* parameters) {
++    if (!g_backBufferIsFp16) return; // chosen when the device was created
++    IDirect3D9* d3d{};
++    if (SUCCEEDED(device->GetDirect3D(&d3d))) PrepareParameters(d3d, parameters);
++    Release(d3d);
++}
++
++bool Refused(HRESULT result, IDirect3DDevice9* device) {
++    if (!g_backBufferIsFp16) return false;
++    if (SUCCEEDED(result) && device) {
++        IDirect3DSwapChain9* chain{};
++        DxvkExtSwapchain* extension{};
++        if (SUCCEEDED(device->GetSwapChain(0u, &chain)) && chain) {
++            (void)chain->QueryInterface(
++                kDxvkExtSwapchain, reinterpret_cast<void**>(&extension));
++        }
++        Release(chain);
++        const bool supported = TakesHdr(extension, ReadDisplay(device));
++        if (extension) extension->Release();
++        if (supported) return false;
++    }
++    g_backBufferIsFp16 = false;
++    g_status = Status::SdrFallback;
++    LogWarning("HDR: refused (device result=0x%08lX), so the game runs in SDR. %s",
++               static_cast<unsigned long>(result), FallbackReason());
++    return true;
++}
++
++void Install(IDirect3DDevice9* device) {
++    if (!device || !g_supported) return;
++    if (g_backBufferIsFp16) {
++        g_device = device;
++        g_colorSpaceSet = false;
++        g_sceneWidth = g_sceneHeight = 0u;
++        ForgetFrame();
++    }
++    void** const table = *reinterpret_cast<void***>(device);
++    if (table == g_table) return; // hooked for the game's first device
++    if (g_table) {
++        LogError("HDR: a second kind of D3D9 device appeared; HDR stays on the first");
++        return;
++    }
++    g_table = table;
++    std::memcpy(g_raw.data(), table, sizeof(g_raw));
++
++    // Not in the patch registry: NovaFix's own hooks claim some of these slots
++    // on top of ours.
++    const std::pair<Slot, void*> hooks[]{
++        {kCreateTexture, reinterpret_cast<void*>(&CreateTextureHook)},
++        {kCreateRenderTarget, reinterpret_cast<void*>(&CreateRenderTargetHook)},
++        {kStretchRect, reinterpret_cast<void*>(&StretchRectHook)},
++        {kSetRenderTarget, reinterpret_cast<void*>(&SetRenderTargetHook)},
++        {kClear, reinterpret_cast<void*>(&ClearHook)},
++        {kSetRenderState, reinterpret_cast<void*>(&SetRenderStateHook)},
++        {kDrawPrimitive, reinterpret_cast<void*>(&DrawPrimitiveHook)},
++        {kDrawIndexedPrimitive, reinterpret_cast<void*>(&DrawIndexedPrimitiveHook)},
++        {kDrawPrimitiveUp, reinterpret_cast<void*>(&DrawPrimitiveUpHook)},
++        {kDrawIndexedPrimitiveUp,
++         reinterpret_cast<void*>(&DrawIndexedPrimitiveUpHook)},
++        {kCreatePixelShader, reinterpret_cast<void*>(&CreatePixelShaderHook)}};
++    for (const auto& [slot, hook] : hooks) {
++        const auto bytes = std::as_bytes(std::span(&hook, 1u));
++        if (!patch::memory::Write(
++                reinterpret_cast<std::byte*>(&table[slot]), bytes).bytesWritten) {
++            LogError("HDR: device hook %u failed", static_cast<unsigned>(slot));
++        }
++    }
++    Log("HDR: device hooks installed");
++}
++
++void BeforeOverlay(IDirect3DDevice9* device) {
++    if (!g_backBufferIsFp16 || device != g_device) return;
++    RestoreCoverageStates(device);
++    g_targetIsHud = false;
++    g_internal = true;
++    // ImGui blends alpha as coverage by itself
++    if (g_finalSurface) {
++        g_overlayRedirected =
++            SUCCEEDED(Raw(device, kSetRenderTarget, DWORD{0}, g_finalSurface));
++    }
++}
++
++void AfterOverlay(IDirect3DDevice9* device) {
++    if (!g_backBufferIsFp16 || device != g_device) return;
++    g_internal = true;
++    if (g_overlayRedirected) {
++        IDirect3DSurface9* backBuffer{};
++        Raw(device, kGetBackBuffer, 0u, 0u, D3DBACKBUFFER_TYPE_MONO, &backBuffer);
++        Raw(device, kSetRenderTarget, DWORD{0}, backBuffer);
++        Release(backBuffer);
++    }
++    Present(device);
++    g_internal = false;
++    g_overlayRedirected = false;
++    g_finalSurface = nullptr;
++    g_hasPicture = false;
++    ReadBlendStates(device);
++}
++
++void BeforeDeviceReset(IDirect3DDevice9* device) {
++    if (device != g_device) return;
++    ReleaseObjects();
++    ForgetFrame();
++    g_colorSpaceSet = false;
++    g_sceneWidth = g_sceneHeight = 0u;
++}
++
++bool OnDeviceReleased(IDirect3DDevice9* device, ULONG references,
++                      bool overlayOwnsDevice) {
++    if (!device || device != g_device) return false;
++    const ULONG owned = OwnedReferences();
++    if (references && owned && references <= owned + (overlayOwnsDevice ? 1u : 0u)) {
++        g_device = nullptr;
++        ForgetFrame();
++        device->AddRef(); // so the last Release goes through the hooks
++        ReleaseObjects();
++        device->Release();
++        return true;
++    }
++    if (!references) {
++        g_device = nullptr;
++        ForgetFrame();
++        g_objects = {};
++    }
++    return false;
++}
++
++float ReportedPeak() { return g_reportedPeak.load(std::memory_order_acquire); }
++
++const char* FallbackReason() {
++    if (compat::IsWine() && !GetModuleHandleW(L"winewayland.drv")) {
++        return "The game is not running through Wine's Wayland driver, which HDR "
++               "usually needs. Use GE-Proton with PROTON_ENABLE_WAYLAND=1.";
++    }
++    return "Check that HDR is turned on for this display.";
++}
++
++Status CurrentStatus() { return g_status.load(std::memory_order_acquire); }
++
++} // namespace novafix::d3d9::hdr
+diff --git a/src/d3d9/hdr/hdr_pipeline.h b/src/d3d9/hdr/hdr_pipeline.h
+new file mode 100644
+index 0000000..7f5ae2f
+--- /dev/null
++++ b/src/d3d9/hdr/hdr_pipeline.h
+@@ -0,0 +1,66 @@
++#pragma once
++
++#include <d3d9.h>
++
++// True HDR for XIII.
++//
++// The game lights and blends in gamma space and stores the scene in 8 bits at
++// 0.75 of its brightness, so everything far above white is cut off. With Hdr
++// on, the scene and the full-size post targets become FP16, the passes that
++// clamp are replaced, and the result is presented as scRGB. Bloom keeps its
++// 8-bit targets, so it looks as it always did.
++//
++// The HUD still draws on the game's own 8-bit surface, over an 8-bit copy of
++// the picture, so its blending is exactly the original's. Two layers therefore
++// exist until the final pass (output.hlsl), which is also what frame generation
++// needs: the HUD-less FP16 picture, and the HUD surface whose alpha holds
++// coverage. HUD colour, premultiplied = surface - picture * (1 - coverage).
++// Whole pictures the game draws there (movies, cross-fades, the blur as a battle
++// opens) are taken out and belong to the picture.
++//
++// With Hdr off nothing here is installed. It needs DXVK (for its D3D9 colour
++// space interface) and is chosen when the device is created.
++namespace novafix::d3d9::hdr {
++
++// Before device creation or reset: switches the back buffer to FP16.
++void PrepareParameters(IDirect3D9* d3d, D3DPRESENT_PARAMETERS* parameters);
++void PrepareParameters(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters);
++
++// Right after device creation: true if there is no FP16 device or its display
++// won't take HDR. The caller then creates it again as the game asked, so the
++// picture is the original one, not an HDR picture cut off at white.
++bool Refused(HRESULT result, IDirect3DDevice9* device);
++
++template <typename Device>
++bool DiscardRefusedDevice(HRESULT result, Device** output) {
++    Device* const device = SUCCEEDED(result) && output ? *output : nullptr;
++    if (!Refused(result, device)) return false;
++    if (device) {
++        device->Release();
++        *output = nullptr;
++    }
++    return true;
++}
++
++// After device creation, before NovaFix's own device hooks, so these sit below.
++void Install(IDirect3DDevice9* device);
++
++// Around the overlay in Present. The overlay draws onto the HUD layer.
++void BeforeOverlay(IDirect3DDevice9* device);
++void AfterOverlay(IDirect3DDevice9* device);
++
++void BeforeDeviceReset(IDirect3DDevice9* device);
++// Drops our objects once nothing but us (and the overlay) keeps the device.
++// True when that released the device for good.
++bool OnDeviceReleased(
++    IDirect3DDevice9* device, ULONG references, bool overlayOwnsDevice);
++
++enum class Status { Off, Unsupported, SdrFallback, Hdr };
++Status CurrentStatus();
++// The likely cause of SdrFallback, for people.
++const char* FallbackReason();
++
++// The display's own figure for its peak, in nits; 0 when it does not say.
++float ReportedPeak();
++
++} // namespace novafix::d3d9::hdr
+diff --git a/src/d3d9/hdr/hdr_shaders.cpp b/src/d3d9/hdr/hdr_shaders.cpp
+new file mode 100644
+index 0000000..7046d0d
+--- /dev/null
++++ b/src/d3d9/hdr/hdr_shaders.cpp
+@@ -0,0 +1,218 @@
++#include "d3d9/hdr/hdr_shaders.h"
++
++#include "d3d9/hdr/bytecode/color_grade.h"
++#include "d3d9/hdr/bytecode/glare_composite.h"
++#include "d3d9/hdr/bytecode/sun_shaft_composite.h"
++#include "diagnostics/log.h"
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <iterator>
++#include <string_view>
++
++namespace novafix::d3d9::hdr::shaders {
++namespace {
++
++// FNV-1a over the whole native bytecode
++constexpr std::uint32_t kGlareComposite = 0xDABADAACu;
++constexpr std::uint32_t kSunShaftComposite = 0x3BBBEDBFu;
++constexpr std::uint32_t kColorGrade = 0xCBBB4A6Eu;
++constexpr std::uint32_t kBloomExtract = 0xF4A683BAu;
++
++constexpr DWORD kPixelShader30 = 0xFFFF0300u;
++constexpr DWORD kEnd = 0x0000FFFFu;
++constexpr DWORD kOpMov = 1u;
++constexpr DWORD kOpMin = 10u;
++constexpr DWORD kOpMax = 11u;
++constexpr DWORD kOpDcl = 31u;
++constexpr DWORD kOpTexld = 66u;
++constexpr DWORD kOpDef = 81u;
++constexpr DWORD kOpComment = 0xFFFEu;
++
++constexpr DWORD kTypeTemp = 0u;
++constexpr DWORD kTypeConst = 2u;
++constexpr DWORD kTypeColorOut = 8u;
++constexpr DWORD kTypeSampler = 10u;
++constexpr unsigned kTempCount = 32u;
++constexpr unsigned kConstantCount = 224u;
++
++constexpr DWORD kParameter = 0x80000000u;
++constexpr DWORD kSaturate = 0x00100000u;
++constexpr DWORD kMaskXyz = 0x00070000u;
++constexpr DWORD kMaskW = 0x00080000u;
++constexpr DWORD kMaskAll = 0x000F0000u;
++constexpr DWORD kSwizzleXyzw = 0x00E40000u;
++constexpr DWORD kSwizzleX = 0x00000000u;
++constexpr DWORD kSwizzleY = 0x00550000u;
++constexpr DWORD kSwizzleW = 0x00FF0000u;
++
++constexpr DWORD Instruction(DWORD opcode, DWORD length) {
++    return opcode | (length << 24);
++}
++constexpr DWORD Register(DWORD type, DWORD index) {
++    return kParameter | ((type & 7u) << 28) | ((type & 0x18u) << 8) | index;
++}
++DWORD RegisterType(DWORD token) {
++    return ((token >> 28) & 7u) | ((token >> 8) & 0x18u);
++}
++DWORD RegisterIndex(DWORD token) { return token & 0x7FFu; }
++
++// Far beyond anything the game lights, only there to keep infinities out
++constexpr float kColorCeiling = 64.0f;
++
++std::size_t InstructionLength(DWORD token) {
++    return (token & 0xFFFFu) == kOpComment
++        ? 1u + ((token >> 16) & 0x7FFFu)
++        : 1u + ((token >> 24) & 0xFu);
++}
++
++std::size_t BytecodeLength(const DWORD* bytecode) {
++    constexpr std::size_t kLimit = 1u << 16;
++    std::size_t index = 1u;
++    while (index < kLimit) {
++        if (bytecode[index] == kEnd) return index + 1u;
++        index += InstructionLength(bytecode[index]);
++    }
++    return 0u;
++}
++
++std::uint32_t Hash(const DWORD* bytecode, std::size_t length) {
++    const auto* const bytes = reinterpret_cast<const std::uint8_t*>(bytecode);
++    std::uint32_t hash = 2166136261u;
++    for (std::size_t i = 0; i < length * sizeof(DWORD); ++i) {
++        hash = (hash ^ bytes[i]) * 16777619u;
++    }
++    return hash;
++}
++
++// Shaders whose result is a depth, written to R32F: not a colour, hands off.
++bool WritesDepth(const DWORD* comment, std::size_t length) {
++    const std::string_view text(
++        reinterpret_cast<const char*>(comment), length * sizeof(DWORD));
++    if (text.substr(0, 4) != "CTAB") return false;
++    for (const std::string_view name :
++         {"shadowBufferZBias", "worldViewProjectionMatrix", "worldViewMatrix",
++          "s_depthParameter"}) {
++        if (text.find(name) != std::string_view::npos) return true;
++    }
++    return false;
++}
++
++// An 8-bit target clamps what a shader returns before blending; FP16 does not.
++// Alpha must stay within 0..1 or blends overshoot, and colour must not go
++// negative. Ends the shader with
++//   max r.xyz, r, 0 / min oC0.xyz, r, ceiling / mov_sat oC0.w, r.w
++std::vector<DWORD> ClampOutput(
++    const DWORD* bytecode, std::size_t length, bool capSampledColor) {
++    std::vector<DWORD> code(bytecode, bytecode + length);
++    std::vector<std::size_t> outputs;
++    std::array<bool, kConstantCount> constantsUsed{};
++    unsigned temps = 0u;
++    std::size_t end = 0u;
++
++    for (std::size_t i = 1u; i < code.size();) {
++        if (code[i] == kEnd) {
++            end = i;
++            break;
++        }
++        const DWORD opcode = code[i] & 0xFFFFu;
++        const std::size_t size = InstructionLength(code[i]);
++        if (opcode == kOpComment) {
++            if (WritesDepth(&code[i + 1u], size - 1u)) return {};
++            i += size;
++            continue;
++        }
++        // dcl starts with a usage token, def ends in literals
++        const std::size_t first = opcode == kOpDcl ? 2u : 1u;
++        const std::size_t last = opcode == kOpDef ? 1u : size - 1u;
++        for (std::size_t p = first; p <= last; ++p) {
++            const DWORD token = code[i + p];
++            if (!(token & kParameter)) continue;
++            const DWORD type = RegisterType(token);
++            const DWORD index = RegisterIndex(token);
++            if (type == kTypeTemp) temps = (std::max)(temps, unsigned(index) + 1u);
++            if (type == kTypeConst && index < kConstantCount) {
++                constantsUsed[index] = true;
++            }
++            if (type == kTypeColorOut && p == 1u) {
++                if (index != 0u) return {}; // multiple targets: not ours
++                outputs.push_back(i + p);
++            }
++        }
++        if (capSampledColor && opcode == kOpTexld &&
++            RegisterType(code[i + 3u]) == kTypeSampler &&
++            RegisterIndex(code[i + 3u]) == 0u) {
++            const DWORD reg = Register(kTypeTemp, RegisterIndex(code[i + 1u]));
++            const std::array<DWORD, 3> cap{
++                Instruction(kOpMov, 2u), reg | kMaskAll | kSaturate,
++                reg | kSwizzleXyzw};
++            code.insert(code.begin() + static_cast<std::ptrdiff_t>(i + size),
++                        cap.begin(), cap.end());
++        }
++        i += size;
++    }
++
++    const auto freeConstant = std::find(
++        constantsUsed.rbegin(), constantsUsed.rend(), false);
++    if (!end || outputs.empty() || temps >= kTempCount ||
++        freeConstant == constantsUsed.rend()) {
++        return {};
++    }
++    const DWORD constant = Register(
++        kTypeConst,
++        static_cast<DWORD>(std::distance(freeConstant, constantsUsed.rend()) - 1));
++    const DWORD result = Register(kTypeTemp, temps);
++    const DWORD output = Register(kTypeColorOut, 0u);
++
++    for (const std::size_t position : outputs) {
++        // Same write mask and modifiers, into the temporary instead
++        code[position] = (code[position] & 0x0FF00000u) |
++                         (code[position] & kMaskAll) | result;
++    }
++    const std::array<DWORD, 11> tail{
++        Instruction(kOpMax, 3u), result | kMaskXyz,
++        result | kSwizzleXyzw, constant | kSwizzleX,
++        Instruction(kOpMin, 3u), output | kMaskXyz,
++        result | kSwizzleXyzw, constant | kSwizzleY,
++        Instruction(kOpMov, 2u), output | kMaskW | kSaturate,
++        result | kSwizzleW};
++    code.insert(code.begin() + static_cast<std::ptrdiff_t>(end),
++                tail.begin(), tail.end());
++    std::array<DWORD, 6> definition{
++        Instruction(kOpDef, 5u), constant | kMaskAll, 0u, 0u, 0u, 0u};
++    std::memcpy(&definition[3], &kColorCeiling, sizeof(kColorCeiling));
++    code.insert(code.begin() + 1, definition.begin(), definition.end());
++    return code;
++}
++
++template <std::size_t N>
++std::vector<DWORD> Copy(const DWORD (&code)[N]) {
++    return {std::begin(code), std::end(code)};
++}
++
++} // namespace
++
++std::vector<DWORD> Replacement(const DWORD* bytecode) {
++    if (!bytecode || bytecode[0] != kPixelShader30) return {};
++    const std::size_t length = BytecodeLength(bytecode);
++    if (!length) return {};
++    const std::uint32_t hash = Hash(bytecode, length);
++    switch (hash) {
++    case kGlareComposite:
++        Log("HDR: bloom composite replaced");
++        return Copy(bytecode::kGlareComposite);
++    case kSunShaftComposite:
++        Log("HDR: sun-shaft composite replaced");
++        return Copy(bytecode::kSunShaftComposite);
++    case kColorGrade:
++        Log("HDR: colour grading replaced");
++        return Copy(bytecode::kColorGrade);
++    default:
++        return ClampOutput(bytecode, length, hash == kBloomExtract);
++    }
++}
++
++} // namespace novafix::d3d9::hdr::shaders
+diff --git a/src/d3d9/hdr/hdr_shaders.h b/src/d3d9/hdr/hdr_shaders.h
+new file mode 100644
+index 0000000..1792189
+--- /dev/null
++++ b/src/d3d9/hdr/hdr_shaders.h
+@@ -0,0 +1,12 @@
++#pragma once
++
++#include <d3d9.h>
++
++#include <vector>
++
++namespace novafix::d3d9::hdr::shaders {
++
++// Bytecode to create instead of the game's, or empty to keep it.
++std::vector<DWORD> Replacement(const DWORD* bytecode);
++
++} // namespace novafix::d3d9::hdr::shaders
+diff --git a/src/d3d9/hdr/one.hlsl b/src/d3d9/hdr/one.hlsl
+new file mode 100644
+index 0000000..93f9626
+--- /dev/null
++++ b/src/d3d9/hdr/one.hlsl
+@@ -0,0 +1,2 @@
++// Writes one: marks an unblended HUD draw as fully covering.
++float4 main() : COLOR { return 1; }
+diff --git a/src/d3d9/hdr/output.hlsl b/src/d3d9/hdr/output.hlsl
+new file mode 100644
+index 0000000..7e9e296
+--- /dev/null
++++ b/src/d3d9/hdr/output.hlsl
+@@ -0,0 +1,30 @@
++// Final pass: puts the HUD layer over the HDR picture and encodes for display.
++sampler2D uiMap : register(s0);      // the game's own 8-bit result, alpha = HUD coverage
++sampler2D pictureMap : register(s1); // HUD-less picture, FP16, white = 1
++float4 levels : register(c0);        // paper white, peak (both nits / 80), HUD gain, has picture
++float4 mode : register(c1);          // x: 0 = SDR, 1 = scRGB, 2 = layers merged only
++
++float4 main(float2 uv : TEXCOORD0) : COLOR {
++    const float4 ui = tex2D(uiMap, uv);
++    float3 color = levels.z * ui.rgb; // no picture: all of it is interface
++    if (levels.w > 0) {
++        const float3 picture = max(tex2D(pictureMap, uv).rgb, 0);
++        // What the game had before the HUD, as stored in 8 bits. The rest of
++        // ui.rgb is what the HUD added (or took away).
++        const float3 stored = floor(saturate(picture) * 255 + 0.5) / 255;
++        const float through = 1 - ui.a;
++        color = picture * through + levels.z * (ui.rgb - stored * through);
++    }
++    if (mode.x < 0.5) return float4(ui.rgb, 1);
++    if (mode.x > 1.5) return float4(max(color, 0), 1);
++
++    // The game works in gamma space throughout: decode once, here.
++    const float3 light = pow(max(color, 0), 2.2) * levels.x;
++    const float brightest = max(light.r, max(light.g, light.b));
++    const float range = max(levels.y - levels.x, 0.001);
++    // Untouched up to paper white, then rolled off towards the display's peak.
++    // One factor for all channels keeps the hue.
++    const float rolled = levels.x + range * (1 - exp(-(brightest - levels.x) / range));
++    const float factor = brightest > levels.x ? rolled / brightest : 1;
++    return float4(light * factor, 1);
++}
+diff --git a/src/d3d9/hdr/picture_copy.hlsl b/src/d3d9/hdr/picture_copy.hlsl
+new file mode 100644
+index 0000000..39c781c
+--- /dev/null
++++ b/src/d3d9/hdr/picture_copy.hlsl
+@@ -0,0 +1,7 @@
++// Copies the finished HUD-less picture into the 8-bit surface the HUD is drawn
++// on. Alpha becomes HUD coverage, so it starts at zero.
++sampler2D picture : register(s0);
++
++float4 main(float2 uv : TEXCOORD0) : COLOR {
++    return float4(saturate(tex2D(picture, uv).rgb), 0);
++}
+diff --git a/src/d3d9/hdr/sun_shaft_composite.hlsl b/src/d3d9/hdr/sun_shaft_composite.hlsl
+new file mode 100644
+index 0000000..f2fb5a5
+--- /dev/null
++++ b/src/d3d9/hdr/sun_shaft_composite.hlsl
+@@ -0,0 +1,11 @@
++// Replaces XIII's sun-shaft composite: the same screen blend, without clamping
++// the picture underneath to white.
++sampler2D sceneMap : register(s0);
++sampler2D shaftMap : register(s1);
++float4 alpha : register(c0);
++
++float4 main(float2 uv : TEXCOORD0, float2 shaftUv : TEXCOORD1) : COLOR {
++    const float3 scene = max(tex2D(sceneMap, uv).rgb, 0);
++    const float3 shaft = saturate(tex2D(shaftMap, shaftUv).rgb);
++    return float4(scene + alpha.x * shaft * (1 - saturate(scene)), 1);
++}
+diff --git a/src/d3d9/hdr/zero.hlsl b/src/d3d9/hdr/zero.hlsl
+new file mode 100644
+index 0000000..b157d60
+--- /dev/null
++++ b/src/d3d9/hdr/zero.hlsl
+@@ -0,0 +1,2 @@
++// Writes zero: floors a subtractive blend with MAX.
++float4 main() : COLOR { return 0; }
+diff --git a/src/d3d9/presentation/presentation_router.cpp b/src/d3d9/presentation/presentation_router.cpp
+index 9f35020..7daa322 100644
+--- a/src/d3d9/presentation/presentation_router.cpp
++++ b/src/d3d9/presentation/presentation_router.cpp
+@@ -3,6 +3,7 @@
+ #include "diagnostics/log.h"
+ #include "compat/compatibility.h"
+ #include "d3d9/device/redundant_state_filter.h"
++#include "d3d9/hdr/hdr_pipeline.h"
+ #include "display/display_profile.h"
+ #include "game/core/features.h"
+ #include "game/core/game_profile.h"
+@@ -80,7 +81,9 @@ bool Begin(IDirect3DDevice9* device, HWND window, Path path) {
+         game::lr_snapshot::OnPresent(device);
+     }
+     game::startup_module_notification::RetryDeferredInstallation();
++    d3d9::hdr::BeforeOverlay(device);
+     overlay::OnPresent(device);
++    d3d9::hdr::AfterOverlay(device);
+     if (compatibilityAllowsChanges && title != game::Title::LightningReturns) {
+         performance::PaceFrame(
+             window, performance::ObservedRefreshRate());
+diff --git a/src/overlay/panels/graphics_panel.cpp b/src/overlay/panels/graphics_panel.cpp
+index f1ae915..870a987 100644
+--- a/src/overlay/panels/graphics_panel.cpp
++++ b/src/overlay/panels/graphics_panel.cpp
+@@ -1,6 +1,7 @@
+ #include "overlay/panels/graphics_panel.h"
+ 
+ #include "d3d9/device/device_hooks.h"
++#include "d3d9/hdr/hdr_pipeline.h"
+ #include "display/aspect_ratio.h"
+ #include "display/monitor_layout.h"
+ #include "game/core/game_profile.h"
+@@ -275,6 +276,54 @@ bool MinimapResetButton(const char* id, const char* tooltip) {
+     return clicked;
+ }
+ 
++void DrawNitsSlider(const char* label, const char* description, const char* id,
++                    float& value, float low, float high, float step) {
++    widgets::SettingRow(label, description);
++    if (ImGui::SliderFloat(id, &value, low, high, "%.0f nits",
++                           ImGuiSliderFlags_AlwaysClamp)) {
++        value = std::round(value / step) * step;
++        g_editPending = true;
++        settings::PreviewGraphics(g_settings);
++    }
++    if (ImGui::IsItemDeactivatedAfterEdit()) FinishGraphicsEdit();
++}
++
++void DrawHdrSettings() {
++    using d3d9::hdr::Status;
++    const Status status = d3d9::hdr::CurrentStatus();
++    if (widgets::BeginSettingsTable("##HdrGraphics")) {
++        widgets::SettingRow(
++            "HDR output",
++            "Keeps the light the game cuts off above white. Needs DXVK and a display in HDR mode. Takes effect after restart");
++        if (ImGui::Checkbox("##Hdr", &g_settings.hdr)) SaveSettings();
++        ImGui::BeginDisabled(status != Status::Hdr);
++        DrawNitsSlider(
++            "Paper white", "Brightness of a white surface in the 3D picture",
++            "##HdrPaperWhite", g_settings.hdrPaperWhite, 80.0f, 400.0f, 1.0f);
++        DrawNitsSlider(
++            "HUD brightness", "Brightness of white in the HUD and menus",
++            "##HdrHudBrightness", g_settings.hdrHudBrightness, 80.0f, 400.0f,
++            1.0f);
++        DrawNitsSlider(
++            "Peak brightness", "The brightest your display can show in a small area",
++            "##HdrPeak", g_settings.hdrPeak, 400.0f, 4000.0f, 10.0f);
++        ImGui::EndDisabled();
++        widgets::EndSettingsTable();
++    }
++    if (const float reported = d3d9::hdr::ReportedPeak(); reported > 0.0f) {
++        ImGui::TextDisabled("The display reports a peak of %.0f nits.",
++                            static_cast<double>(reported));
++    }
++    if (status == Status::SdrFallback) {
++        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
++        ImGui::TextWrapped("HDR was refused, so the picture is shown in SDR. %s",
++                           d3d9::hdr::FallbackReason());
++        ImGui::PopStyleColor();
++    } else if (status == Status::Unsupported) {
++        ImGui::TextDisabled("HDR needs DXVK's Direct3D 9.");
++    }
++}
++
+ void DrawGraphicsSettings() {
+     const bool presentationAvailable = game::Supports(game::Capability::PresentationOverride);
+     if (!presentationAvailable) {
+@@ -449,6 +498,10 @@ void DrawGraphicsSettings() {
+         }
+     }
+ 
++    if (ff13Title && state::CollapsingHeader("HDR", L"GraphicsHdr")) {
++        DrawHdrSettings();
++    }
++
+     const auto title = game::CurrentProfile().title;
+     const bool minimapAvailable =
+         (title == game::Title::FinalFantasyXIII ||
+diff --git a/src/settings/default_config.cpp b/src/settings/default_config.cpp
+index 9c1808b..b79432c 100644
+--- a/src/settings/default_config.cpp
++++ b/src/settings/default_config.cpp
+@@ -118,6 +118,12 @@ void AppendGraphics(std::string& output, game::Title title) {
+     if (title == game::Title::FinalFantasyXIII) {
+         AppendLine(output, "; Keep the HUD inside the centred 16:9 area on ultrawide displays");
+         AppendBoolean(output, "CenterHud", value.centerHud);
++        AppendLine(output, "; True HDR output. Needs DXVK and a display in HDR mode. Levels are in nits:");
++        AppendLine(output, "; white in the 3D picture (80-400), white in the HUD (80-400), the display's peak (400-10000)");
++        AppendBoolean(output, "Hdr", value.hdr);
++        AppendValue(output, "HdrPaperWhite", value.hdrPaperWhite);
++        AppendValue(output, "HdrHudBrightness", value.hdrHudBrightness);
++        AppendValue(output, "HdrPeak", value.hdrPeak);
+     }
+     AppendBoolean(output, "RoundMinimap", value.roundMinimap);
+     AppendValue(output, "MinimapScale", value.minimapScale);
+diff --git a/src/settings/graphics_settings.cpp b/src/settings/graphics_settings.cpp
+index 2b300ac..329fc00 100644
+--- a/src/settings/graphics_settings.cpp
++++ b/src/settings/graphics_settings.cpp
+@@ -44,6 +44,9 @@ void ApplyLiveFields(GraphicsSettings& target,
+     target.minimapVerticalOffset = source.minimapVerticalOffset;
+     target.anisotropicFiltering = source.anisotropicFiltering;
+     target.xiii2MipLodBias = source.xiii2MipLodBias;
++    target.hdrPaperWhite = source.hdrPaperWhite;
++    target.hdrHudBrightness = source.hdrHudBrightness;
++    target.hdrPeak = source.hdrPeak;
+ }
+ 
+ void BuildPaths() {
+@@ -134,6 +137,13 @@ void Normalize(GraphicsSettings& value) {
+         std::clamp(value.minimapHorizontalOffset, -16384.0f, 16384.0f);
+     value.minimapVerticalOffset =
+         std::clamp(value.minimapVerticalOffset, -16384.0f, 16384.0f);
++    const auto nits = [](float& level, float fallback, float low, float high) {
++        if (!std::isfinite(level)) level = fallback;
++        level = std::clamp(level, low, high);
++    };
++    nits(value.hdrPaperWhite, 203.0f, 80.0f, 400.0f);
++    nits(value.hdrHudBrightness, 203.0f, 80.0f, 400.0f);
++    nits(value.hdrPeak, 1000.0f, 400.0f, 10000.0f);
+ }
+ 
+ GraphicsSettings LoadSettings() {
+@@ -201,6 +211,15 @@ GraphicsSettings LoadSettings() {
+         loaded.ff13HardwareShadowPcf = ini::ReadBoolean(
+             g_configPath, L"Graphics", L"HardwareShadowPcf",
+             loaded.ff13HardwareShadowPcf);
++        loaded.hdr = ini::ReadBoolean(
++            g_configPath, L"Graphics", L"Hdr", loaded.hdr);
++        loaded.hdrPaperWhite = ini::ReadFloat(
++            g_configPath, L"Graphics", L"HdrPaperWhite", loaded.hdrPaperWhite);
++        loaded.hdrHudBrightness = ini::ReadFloat(
++            g_configPath, L"Graphics", L"HdrHudBrightness",
++            loaded.hdrHudBrightness);
++        loaded.hdrPeak = ini::ReadFloat(
++            g_configPath, L"Graphics", L"HdrPeak", loaded.hdrPeak);
+     }
+     Normalize(loaded);
+     g_correctScreenSpaceAlignment.store(
+@@ -248,7 +267,7 @@ bool SaveConfig(const GraphicsSettings& value) {
+     const bool unknown = title == game::Title::Unknown;
+ 
+     std::vector<ini::Entry> entries;
+-    entries.reserve(24);
++    entries.reserve(28);
+     AddSetting(entries, L"OverrideLauncherGraphics",
+                value.overrideLauncherGraphics);
+     AddSetting(entries, L"DisplayMode",
+@@ -273,6 +292,10 @@ bool SaveConfig(const GraphicsSettings& value) {
+                    value.highResolutionScissorFix);
+         AddSetting(entries, L"HardwareShadowPcf",
+                    value.ff13HardwareShadowPcf);
++        AddSetting(entries, L"Hdr", value.hdr);
++        AddSetting(entries, L"HdrPaperWhite", value.hdrPaperWhite);
++        AddSetting(entries, L"HdrHudBrightness", value.hdrHudBrightness);
++        AddSetting(entries, L"HdrPeak", value.hdrPeak);
+     }
+     AddSetting(entries, L"CenterHud", value.centerHud);
+     AddSetting(entries, L"RoundMinimap", value.roundMinimap);
+diff --git a/src/settings/graphics_settings.h b/src/settings/graphics_settings.h
+index a330e59..611c4bf 100644
+--- a/src/settings/graphics_settings.h
++++ b/src/settings/graphics_settings.h
+@@ -38,6 +38,11 @@ struct GraphicsSettings {
+     bool xiii2ShaderCorrections{true};
+     bool xiii2OptimizeShadowPipeline{true};
+     bool ff13HardwareShadowPcf{false};
++    // XIII only. Brightness levels are in nits
++    bool hdr{false};
++    float hdrPaperWhite{203.0f};
++    float hdrHudBrightness{203.0f};
++    float hdrPeak{1000.0f};
+ };
+ 
+ void SetGraphicsTitle(game::Title title);

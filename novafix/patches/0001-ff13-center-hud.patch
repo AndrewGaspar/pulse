@@ -10,6 +10,30 @@ index ec41244..9f8fa1a 100644
      src/game/titles/ff13/ui/gui_aspect.cpp
      src/game/titles/ff13/ui/map_alert_vfx.cpp
      src/game/titles/ff13/ui/menu/menu_aspect.cpp
+diff --git a/src/d3d9/device/device_hooks.cpp b/src/d3d9/device/device_hooks.cpp
+index 603e462..1a23fe0 100644
+--- a/src/d3d9/device/device_hooks.cpp
++++ b/src/d3d9/device/device_hooks.cpp
+@@ -180,16 +180,18 @@ HRESULT STDMETHODCALLTYPE SetScissorRectHook(
+         targetHeight == record.backBufferHeight &&
+         game::ff13_ui::menu_aspect::ActiveGuiListScissorRect(
+             source, menuListRect)) {
++        game::ff13_ui::menu_aspect::ConstrainScissorRect(menuListRect);
+         const RECT output{
+             menuListRect.left, menuListRect.top,
+             menuListRect.right, menuListRect.bottom};
+         return functions.setScissorRect(self, &output);
+     }
+ 
+-    const display::ScissorRect scaled = xiiiAspect
++    display::ScissorRect scaled = xiiiAspect
+         ? display::FitAuthoredScissorRectToViewport(
+               source, display::ResolveAspectRatio(targetWidth, targetHeight))
+         : display::ScaleScissorRect(source, targetWidth, targetHeight);
++    if (xiiiAspect) game::ff13_ui::menu_aspect::ConstrainScissorRect(scaled);
+     const RECT output{scaled.left, scaled.top, scaled.right, scaled.bottom};
+     return functions.setScissorRect(self, &output);
+ }
 diff --git a/src/game/titles/ff13/ui/battle_hud_layout.cpp b/src/game/titles/ff13/ui/battle_hud_layout.cpp
 index 239aef0..762fe2e 100644
 --- a/src/game/titles/ff13/ui/battle_hud_layout.cpp
@@ -24,7 +48,7 @@ index 239aef0..762fe2e 100644
      if (gutterX == 0.0f && gutterY == 0.0f) return;
  
 diff --git a/src/game/titles/ff13/ui/ff13_gui.h b/src/game/titles/ff13/ui/ff13_gui.h
-index 7cc2c15..a58f61a 100644
+index 7cc2c15..dd8500f 100644
 --- a/src/game/titles/ff13/ui/ff13_gui.h
 +++ b/src/game/titles/ff13/ui/ff13_gui.h
 @@ -1,6 +1,7 @@
@@ -35,7 +59,16 @@ index 7cc2c15..a58f61a 100644
  #include "game/core/image_view.h"
  
  #include <windows.h>
-@@ -128,6 +129,11 @@ inline float HorizontalGutter(const display::AspectRatio& aspect) {
+@@ -16,6 +17,8 @@ constexpr std::uint32_t Rva(std::uint32_t va) { return va - 0x400000u; }
+ constexpr std::uint32_t kNodeFlagSkip      = 0x01u;
+ constexpr std::uint32_t kNodeFlagDirty     = 0x04u;
+ constexpr std::uint32_t kNodeFlagPropagate = 0x08u;
++// Ours: the game only uses the low bits. Marks backgrounds for hud_clip.
++constexpr std::uint32_t kNodeFlagFullWidth = 0x40000000u;
+ 
+ // Shared FF13 GUI global & vtable RVAs (based on default 0x400000 image base).
+ constexpr std::uint32_t kGuiManagerPointerRva        = Rva(0x2826A4Cu);
+@@ -128,6 +131,11 @@ inline float HorizontalGutter(const display::AspectRatio& aspect) {
      return std::isfinite(gutter) ? gutter : 0.0f;
  }
  
@@ -47,12 +80,21 @@ index 7cc2c15..a58f61a 100644
  inline float VerticalGutter(const display::AspectRatio& aspect) {
      if (!aspect.valid || !std::isfinite(aspect.safeScaleY) ||
          aspect.safeScaleY <= 0.0f || aspect.safeScaleY >= 1.0f) {
+@@ -140,7 +148,7 @@ inline float VerticalGutter(const display::AspectRatio& aspect) {
+ inline float HorizontalColumnOffset(const display::AspectRatio& aspect,
+                                     ColumnSide side) {
+     if (side == ColumnSide::Center) return 0.0f;
+-    return HorizontalGutter(aspect) * static_cast<int>(side);
++    return HudHorizontalGutter(aspect) * static_cast<int>(side);
+ }
+ 
+ inline void ScaleNodeX(GuiNode* node, float scaleX) {
 diff --git a/src/game/titles/ff13/ui/hud_clip.cpp b/src/game/titles/ff13/ui/hud_clip.cpp
 new file mode 100644
-index 0000000..51ada54
+index 0000000..f15d717
 --- /dev/null
 +++ b/src/game/titles/ff13/ui/hud_clip.cpp
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,371 @@
 +#include "game/titles/ff13/ui/hud_clip.h"
 +
 +#include "display/aspect_ratio.h"
@@ -61,72 +103,191 @@ index 0000000..51ada54
 +#include "game/titles/ff13/ui/ff13_gui.h"
 +#include "game/titles/ff13/ui/scissor_fix.h"
 +#include "patch/detour32.h"
++#include "patch/transaction.h"
 +#include "settings/graphics_settings.h"
 +
 +#include <windows.h>
 +#include <d3d9.h>
 +
++#include <algorithm>
 +#include <array>
 +#include <cstddef>
 +#include <cstdint>
++#include <cstring>
 +
 +namespace novafix::game::ff13_ui::hud_clip {
 +namespace {
 +
-+using ProductDrawFn = void* (__thiscall*)(void*, int);
++using ProductDrawFn   = void* (__thiscall*)(void*, int);
++using NodeDrawFn      = void (__thiscall*)(void*, int);
++using ScissorEnableFn = void (__cdecl*)(int);
++using FlushFn         = void (__thiscall*)(void*);
++using PictureDrawFn   = void (__thiscall*)(
++    void*, float, float, float, float, float, float, int);
 +
-+constexpr std::uint32_t kProductDrawRva = Rva(0xA0B890u);
-+constexpr std::uint32_t kGameDeviceRva  = Rva(0x283EAC0u);
-+constexpr std::array<std::byte, 9> kProductDrawPrefix{
++constexpr std::uint32_t kProductDrawDispatchRva = Rva(0x8E3B5Cu);
++constexpr std::uint32_t kNodeDrawRva            = Rva(0x8D8740u);
++constexpr std::uint32_t kImageNodeDrawRva       = Rva(0xA6A040u);
++constexpr std::uint32_t kScissorEnableRva       = Rva(0xEAC040u);
++constexpr std::uint32_t kFlushRva               = Rva(0x8E3BE0u);
++constexpr std::uint32_t kPictureDrawRva         = Rva(0xAA94A0u);
++constexpr std::uint32_t kGameDeviceRva          = Rva(0x283EAC0u);
++constexpr std::size_t kRendererOffset           = 0x4Cu;
++constexpr std::uint32_t kMenuFrameVtableRva     = Rva(0x1151E00u);
++constexpr std::size_t kProductDrawVtableSlot    = 0xFCu / 4u;
++constexpr std::array<std::byte, 9> kNodeDrawPrefix{
 +    std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC},
-+    std::byte{0x83}, std::byte{0xEC}, std::byte{0x50},
-+    std::byte{0x89}, std::byte{0x4D}, std::byte{0xB0}};
++    std::byte{0x83}, std::byte{0xEC}, std::byte{0x0C},
++    std::byte{0x89}, std::byte{0x4D}, std::byte{0xF4}};
++constexpr std::array<std::byte, 9> kImageNodeDrawPrefix{
++    std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC},
++    std::byte{0x83}, std::byte{0xEC}, std::byte{0x74},
++    std::byte{0x89}, std::byte{0x4D}, std::byte{0x90}};
++constexpr std::array<std::byte, 9> kPictureDrawPrefix{
++    std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC},
++    std::byte{0x81}, std::byte{0xEC}, std::byte{0xEC},
++    std::byte{0x03}, std::byte{0x00}, std::byte{0x00}};
++constexpr std::array<std::byte, 6> kScissorEnablePrefix{
++    std::byte{0x8A}, std::byte{0x44}, std::byte{0x24}, std::byte{0x04},
++    std::byte{0x8B}, std::byte{0x0D}};
 +
-+patch::Detour32 g_productDrawDetour;
-+ProductDrawFn g_productDraw{};
++patch::Detour32 g_nodeDrawDetour;
++patch::Detour32 g_imageNodeDrawDetour;
++patch::Detour32 g_scissorEnableDetour;
++patch::Detour32 g_pictureDrawDetour;
++NodeDrawFn g_nodeDraw{};
++NodeDrawFn g_imageNodeDraw{};
++ScissorEnableFn g_scissorEnable{};
++PictureDrawFn g_pictureDraw{};
++FlushFn g_flush{};
++std::byte** g_guiManager{};
 +IDirect3DDevice9** g_gameDevice{};
-+GuiManager** g_guiManagerPointer{};
 +std::uintptr_t g_imageBase{};
 +
 +struct ActiveClip {
-+    bool active{};
++    IDirect3DDevice9* device{};
 +    display::ScissorRect rect{};
++    display::ScissorRect submitted{};
 +};
 +thread_local ActiveClip g_clip{};
++thread_local bool g_clipTopNodes{};
 +
-+bool BattleHudPresent() {
-+    constexpr std::uint32_t kPartyHpVtableRva = Rva(0x1143400u); // BtlHpAtb
-+    const GuiManager* const manager =
-+        g_guiManagerPointer ? *g_guiManagerPointer : nullptr;
-+    const GuiProduct* product = manager ? manager->products : nullptr;
-+    for (unsigned count = 0; product && count < 256u; ++count) {
-+        if (product->root &&
-+            VtableRva(product, g_imageBase) == kPartyHpVtableRva) return true;
-+        product = product->next;
-+    }
-+    return false;
++bool SameRect(const display::ScissorRect& a, const display::ScissorRect& b) {
++    return a.left == b.left && a.top == b.top &&
++        a.right == b.right && a.bottom == b.bottom;
 +}
 +
-+// These strips are longer than the authored canvas, so a wide screen would
-+// show their ends. Damage numbers, target frames and other world-anchored
-+// products must stay unclipped.
-+bool OverhangsSafeArea(const void* product) {
++// Damage numbers, target frames, the minimap and other products that follow
++// the 3D view, and full-screen fades, must stay unclipped.
++bool BelongsInSafeArea(const void* product) {
 +    switch (VtableRva(product, g_imageBase)) {
++    // Battle and field.
 +    case Rva(0x11446D8u): // BtlOptName (Paradigm Shift)
 +    case Rva(0x1142628u): // BtlDriveBtn (Eidolon)
 +    case Rva(0x1142D30u): // BtlSummon (Gestalt gauge)
++    case Rva(0x1144C40u): // Battle results
++    case Rva(0x1149C40u): // Game over
++    case Rva(0x1143400u): // BtlHpAtb (these windows slide in from outside)
++    case Rva(0x1146CD0u): // BtlTpGauge
++    case Rva(0x11421E0u): // BtlCmdStk
++    case Rva(0x1146338u): // BtlTopCmd
++    case Rva(0x11416B8u): // BtlAblList
++    case Rva(0x1146A58u): // Techniques
++    case Rva(0x1143B38u): // BtlItem
++    case Rva(0x1145DA0u): // BtlTgtList
++    case Rva(0x1142FD8u): // BtlForma (paradigm list)
++    case Rva(0x1144418u): // BtlOptInfo
++    case Rva(0x11428B0u): // Eidolon status
++    case Rva(0x1141398u): // Party chatter on the field
 +    case Rva(0x1198D40u): // Sub-location (area name)
++    case Rva(0x114A190u): // Help line
++    case Rva(0x11499E8u): // Hand cursor
++    // Menus.
++    case kMenuFrameVtableRva:
++    case Rva(0x11549A8u): // Main menu
++    case Rva(0x1153138u): // Paradigm deck
++    case Rva(0x1153568u): // Paradigm roles
++    case Rva(0x11544F0u): // Status
++    case Rva(0x114E730u): // Crystarium
++    case Rva(0x114AF78u): // Abilities
++    case Rva(0x11509E8u): // Equipment
++    case Rva(0x114FCB0u): // Equipment lists
++    case Rva(0x1150648u): // Weapons and accessories
++    case Rva(0x11515C0u): // Inventory
++    case Rva(0x1155540u): // Map frame
++    case Rva(0x11550D0u): // Field map
++    case Rva(0x1152578u): // Mission list
++    case Rva(0x1155DE8u): // Mission summary
++    case Rva(0x1156738u): // Mission complete
++    case Rva(0x1156198u): // Mission results
++    case Rva(0x114BA60u): // Datalog
++    case Rva(0x114B618u):
++    case Rva(0x114BFD0u):
++    case Rva(0x114C158u):
++    case Rva(0x114C2D8u):
++    case Rva(0x1152940u): // Enemy list
++    case Rva(0x114D548u): // Gamepad controls
++    case Rva(0x11990E8u): // Datalog article
++    case Rva(0x114D4D0u): // Settings
++    case Rva(0x114D000u): // Settings choices
++    case Rva(0x1153D90u): // Shop selection
++    case Rva(0x1153920u): // Shop items
++    case Rva(0x1154158u): // Shop sale list
++    case Rva(0x1150078u): // Upgrade and dismantle
++    case Rva(0x11984C8u): // Save and load
++    case Rva(0x1198AB0u): // Loading screen
++    case Rva(0x1199A20u): // Title menu
 +        return true;
-+    case Rva(0x114A190u): // Help: menus stretch this rule on purpose.
-+        return BattleHudPresent();
 +    default:
 +        return false;
 +    }
 +}
 +
-+class ScopedSafeAreaScissor {
++// The rectangle is already in back-buffer pixels.
++bool SetPixelRect(IDirect3DDevice9* device, const display::ScissorRect& rect) {
++    const RECT pixels{rect.left, rect.top, rect.right, rect.bottom};
++    const scissor_fix::ScopedBypass bypass;
++    return SUCCEEDED(device->SetScissorRect(&pixels));
++}
++
++struct ScissorState {
++    RECT rect{};
++    DWORD enabled{};
++
++    bool Read(IDirect3DDevice9* device) {
++        return SUCCEEDED(device->GetScissorRect(&rect)) &&
++            SUCCEEDED(device->GetRenderState(D3DRS_SCISSORTESTENABLE,
++                                             &enabled));
++    }
++    void Write(IDirect3DDevice9* device) const {
++        device->SetRenderState(D3DRS_SCISSORTESTENABLE, enabled);
++        SetPixelRect(device, {rect.left, rect.top, rect.right, rect.bottom});
++    }
++};
++
++// The game batches its quads, so anything queued must be drawn before the
++// scissor changes.
++void FlushQuads() {
++    if (g_guiManager && *g_guiManager) {
++        g_flush(*g_guiManager + kRendererOffset);
++    }
++}
++
++void ApplyClip() {
++    g_clip.submitted = g_clip.rect;
++    SetPixelRect(g_clip.device, g_clip.rect);
++    g_clip.device->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
++}
++
++display::ScissorRect SafeRect(const display::AspectRatio& aspect) {
++    const auto safe = display::FitAuthoredScissorRectToViewport(
++        {0, 0, 1280, 720}, aspect);
++    return {safe.left, 0, safe.right, static_cast<std::int32_t>(aspect.height)};
++}
++
++class ScopedSafeAreaClip {
 +public:
-+    explicit ScopedSafeAreaScissor(bool enabled) {
++    explicit ScopedSafeAreaClip(bool enabled) {
 +        if (!enabled) return;
 +        const auto aspect = display::CurrentAspectRatio();
 +        if (!aspect.valid || aspect.safeScaleX >= 1.0f) return;
@@ -135,49 +296,103 @@ index 0000000..51ada54
 +        D3DVIEWPORT9 viewport{};
 +        if (!device || FAILED(device->GetViewport(&viewport)) ||
 +            viewport.Width != aspect.width ||
-+            viewport.Height != aspect.height ||
-+            FAILED(device->GetScissorRect(&previousRect_)) ||
-+            FAILED(device->GetRenderState(D3DRS_SCISSORTESTENABLE,
-+                                          &previousEnabled_))) {
++            viewport.Height != aspect.height || !original_.Read(device)) {
 +            return;
 +        }
-+        const auto safe = display::FitAuthoredScissorRectToViewport(
-+            {0, 0, 1280, 720}, aspect);
-+        const RECT rect{safe.left, 0, safe.right,
-+                        static_cast<LONG>(aspect.height)};
-+        if (!SetRect(device, rect)) return;
-+        device->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
-+        device_ = device;
-+        g_clip = {true, {rect.left, rect.top, rect.right, rect.bottom}};
++        g_clip = {device, SafeRect(aspect), {}};
++        FlushQuads();
++        ApplyClip();
++        active_ = true;
 +    }
 +
-+    ~ScopedSafeAreaScissor() {
-+        if (!device_) return;
-+        g_clip = previousClip_;
-+        device_->SetRenderState(D3DRS_SCISSORTESTENABLE, previousEnabled_);
-+        SetRect(device_, previousRect_);
++    ~ScopedSafeAreaClip() {
++        if (!active_) return;
++        FlushQuads();
++        IDirect3DDevice9* const device = g_clip.device;
++        g_clip = previous_;
++        original_.Write(device);
 +    }
 +
-+    ScopedSafeAreaScissor(const ScopedSafeAreaScissor&) = delete;
-+    ScopedSafeAreaScissor& operator=(const ScopedSafeAreaScissor&) = delete;
++    ScopedSafeAreaClip(const ScopedSafeAreaClip&) = delete;
++    ScopedSafeAreaClip& operator=(const ScopedSafeAreaClip&) = delete;
 +
 +private:
-+    // The rectangle is already in back-buffer pixels.
-+    static bool SetRect(IDirect3DDevice9* device, const RECT& rect) {
-+        const scissor_fix::ScopedBypass bypass;
-+        return SUCCEEDED(device->SetScissorRect(&rect));
-+    }
-+
-+    IDirect3DDevice9* device_{};
-+    ActiveClip previousClip_{g_clip};
-+    RECT previousRect_{};
-+    DWORD previousEnabled_{};
++    ActiveClip previous_{g_clip};
++    ScissorState original_{};
++    bool active_{};
 +};
 +
 +void* __fastcall ProductDrawHook(void* product, void*, int pass) {
-+    const ScopedSafeAreaScissor scissor(
-+        settings::CenterHudEnabled() && OverhangsSafeArea(product));
-+    return g_productDraw(product, pass);
++    const auto* const gui = static_cast<const GuiProduct*>(product);
++    const bool clipped =
++        settings::CenterHudEnabled() && BelongsInSafeArea(product);
++    // The menu frame also fades a full-width snapshot of the scene, so only
++    // the nodes it draws are clipped, not everything.
++    const bool nodesOnly =
++        clipped && VtableRva(product, g_imageBase) == kMenuFrameVtableRva;
++    const ScopedSafeAreaClip clip(clipped && !nodesOnly);
++    const auto draw = reinterpret_cast<ProductDrawFn>(
++        gui->vtable[kProductDrawVtableSlot]);
++    g_clipTopNodes = nodesOnly;
++    void* const result = draw(product, pass);
++    g_clipTopNodes = false;
++    return result;
++}
++
++template <NodeDrawFn* Original>
++void __fastcall NodeDrawHook(void* nodePtr, void*, int pass) {
++    const auto* const node = static_cast<const GuiNode*>(nodePtr);
++    if (g_clipTopNodes) {
++        g_clipTopNodes = false;
++        {
++            const ScopedSafeAreaClip clip(
++                (node->dirtyFlags & kNodeFlagFullWidth) == 0u);
++            (*Original)(nodePtr, pass);
++        }
++        g_clipTopNodes = true;
++        return;
++    }
++    if (!g_clip.device || (node->dirtyFlags & kNodeFlagFullWidth) == 0u) {
++        (*Original)(nodePtr, pass);
++        return;
++    }
++    const ActiveClip clip = g_clip;
++    FlushQuads();
++    clip.device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
++    g_clip = {};
++    (*Original)(nodePtr, pass);
++    FlushQuads();
++    g_clip = clip;
++    ApplyClip();
++}
++
++// List widgets switch the scissor off when they are done with it.
++void __cdecl ScissorEnableHook(int enable) {
++    g_scissorEnable(enable);
++    if (g_clip.device && (enable & 0xFF) == 0) ApplyClip();
++}
++
++// Key binding diagrams and similar pictures are drawn in clip space, which
++// stretches them across the whole viewport.
++void __fastcall PictureDrawHook(void* picture, void*, float x, float y,
++                                float left, float top, float right,
++                                float bottom, int blend) {
++    const auto aspect = display::CurrentAspectRatio();
++    IDirect3DDevice9* const device = g_gameDevice ? *g_gameDevice : nullptr;
++    D3DVIEWPORT9 viewport{};
++    const bool fit = settings::CenterHudEnabled() && aspect.valid &&
++        aspect.safeScaleX < 1.0f && device &&
++        SUCCEEDED(device->GetViewport(&viewport)) &&
++        viewport.Width == aspect.width && viewport.Height == aspect.height;
++    if (fit) {
++        const auto safe = SafeRect(aspect);
++        D3DVIEWPORT9 centered = viewport;
++        centered.X = static_cast<DWORD>(safe.left);
++        centered.Width = static_cast<DWORD>(safe.right - safe.left);
++        device->SetViewport(&centered);
++    }
++    g_pictureDraw(picture, x, y, left, top, right, bottom, blend);
++    if (fit) device->SetViewport(&viewport);
 +}
 +
 +} // namespace
@@ -186,44 +401,85 @@ index 0000000..51ada54
 +    g_imageBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
 +    g_gameDevice = reinterpret_cast<IDirect3DDevice9**>(
 +        Target(image, kGameDeviceRva));
-+    g_guiManagerPointer = reinterpret_cast<GuiManager**>(
++    g_flush = reinterpret_cast<FlushFn>(Target(image, kFlushRva));
++    g_guiManager = reinterpret_cast<std::byte**>(
 +        Target(image, kGuiManagerPointerRva));
 +}
 +
-+bool InstallDetour(const ImageView& image) {
-+    return g_productDrawDetour.Install(
-+        "ff13-hud-safe-area-clip", Target(image, kProductDrawRva),
-+        reinterpret_cast<void*>(&ProductDrawHook), kProductDrawPrefix,
-+        reinterpret_cast<void**>(&g_productDraw));
++bool RegisterProductDrawPatch(patch::Transaction& calls) {
++    // mov eax, [edx+0xFC] before the indirect call becomes mov eax, hook.
++    constexpr std::array<std::byte, 6> expected{
++        std::byte{0x8B}, std::byte{0x82}, std::byte{0xFC},
++        std::byte{0x00}, std::byte{0x00}, std::byte{0x00}};
++    std::array<std::byte, 6> replacement{};
++    replacement[0] = std::byte{0xB8};
++    replacement[5] = std::byte{0x90};
++    const auto hook = reinterpret_cast<std::uintptr_t>(&ProductDrawHook);
++    std::memcpy(replacement.data() + 1, &hook, sizeof(hook));
++    return calls.Add(kProductDrawDispatchRva, expected, replacement);
++}
++
++bool InstallDetours(const ImageView& image) {
++    return g_nodeDrawDetour.Install(
++            "ff13-gui-node-safe-area-clip", Target(image, kNodeDrawRva),
++            reinterpret_cast<void*>(&NodeDrawHook<&g_nodeDraw>),
++            kNodeDrawPrefix, reinterpret_cast<void**>(&g_nodeDraw)) &&
++        g_imageNodeDrawDetour.Install(
++            "ff13-gui-image-node-safe-area-clip",
++            Target(image, kImageNodeDrawRva),
++            reinterpret_cast<void*>(&NodeDrawHook<&g_imageNodeDraw>),
++            kImageNodeDrawPrefix,
++            reinterpret_cast<void**>(&g_imageNodeDraw)) &&
++        g_scissorEnableDetour.Install(
++            "ff13-gui-scissor-safe-area-clip",
++            Target(image, kScissorEnableRva),
++            reinterpret_cast<void*>(&ScissorEnableHook), kScissorEnablePrefix,
++            reinterpret_cast<void**>(&g_scissorEnable)) &&
++        g_pictureDrawDetour.Install(
++            "ff13-gui-picture-safe-area", Target(image, kPictureDrawRva),
++            reinterpret_cast<void*>(&PictureDrawHook), kPictureDrawPrefix,
++            reinterpret_cast<void**>(&g_pictureDraw));
 +}
 +
 +void Revert() {
-+    g_productDrawDetour.RevertAndClear(g_productDraw);
++    g_pictureDrawDetour.RevertAndClear(g_pictureDraw);
++    g_scissorEnableDetour.RevertAndClear(g_scissorEnable);
++    g_imageNodeDrawDetour.RevertAndClear(g_imageNodeDraw);
++    g_nodeDrawDetour.RevertAndClear(g_nodeDraw);
 +}
 +
-+// The sprite renderer reads the scissor back and submits it again. It is
-+// already in back-buffer pixels, so it must not be transformed twice.
 +bool ActiveRect(const display::ScissorRect& source,
 +                display::ScissorRect& output) {
-+    if (!g_clip.active ||
-+        source.left != g_clip.rect.left || source.top != g_clip.rect.top ||
-+        source.right != g_clip.rect.right ||
-+        source.bottom != g_clip.rect.bottom) return false;
-+    output = g_clip.rect;
++    if (!g_clip.device || (!SameRect(source, g_clip.rect) &&
++                           !SameRect(source, g_clip.submitted))) return false;
++    output = source;
 +    return true;
++}
++
++void Constrain(display::ScissorRect& rect) {
++    if (!g_clip.device) return;
++    rect.left = std::clamp(rect.left, g_clip.rect.left, g_clip.rect.right);
++    rect.right = std::clamp(rect.right, rect.left, g_clip.rect.right);
++    rect.top = std::clamp(rect.top, g_clip.rect.top, g_clip.rect.bottom);
++    rect.bottom = std::clamp(rect.bottom, rect.top, g_clip.rect.bottom);
++    g_clip.submitted = rect;
 +}
 +
 +} // namespace novafix::game::ff13_ui::hud_clip
 diff --git a/src/game/titles/ff13/ui/hud_clip.h b/src/game/titles/ff13/ui/hud_clip.h
 new file mode 100644
-index 0000000..0891153
+index 0000000..d7b4159
 --- /dev/null
 +++ b/src/game/titles/ff13/ui/hud_clip.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,32 @@
 +#pragma once
 +
 +namespace novafix::display {
 +struct ScissorRect;
++}
++
++namespace novafix::patch {
++class Transaction;
 +}
 +
 +namespace novafix::game {
@@ -232,19 +488,27 @@ index 0000000..0891153
 +
 +namespace novafix::game::ff13_ui::hud_clip {
 +
-+// Clips HUD strips that were authored to run off a 16:9 screen.
++// With CenterHud on, clips the HUD and menus to the 16:9 area, because many
++// parts were authored to run off, or wait beyond, the edge of a 16:9 screen.
++// Nodes flagged kNodeFlagFullWidth (backgrounds) are drawn unclipped.
 +void Prepare(const ImageView& image);
-+bool InstallDetour(const ImageView& image);
++bool RegisterProductDrawPatch(patch::Transaction& calls);
++bool InstallDetours(const ImageView& image);
 +void Revert();
++
++// The sprite renderer reads the scissor back and submits it again. Returns
++// true when source is such a rectangle, already in back-buffer pixels.
 +bool ActiveRect(const display::ScissorRect& source,
 +                display::ScissorRect& output);
++// Limits a back-buffer rectangle to the active clip, if there is one.
++void Constrain(display::ScissorRect& rect);
 +
 +} // namespace novafix::game::ff13_ui::hud_clip
 diff --git a/src/game/titles/ff13/ui/menu/menu_aspect.cpp b/src/game/titles/ff13/ui/menu/menu_aspect.cpp
-index 4e0319f..f9fea30 100644
+index 4e0319f..9645031 100644
 --- a/src/game/titles/ff13/ui/menu/menu_aspect.cpp
 +++ b/src/game/titles/ff13/ui/menu/menu_aspect.cpp
-@@ -4,6 +4,7 @@
+@@ -4,10 +4,12 @@
  #include "game/core/image_view.h"
  #include "game/titles/ff13/ui/battle_hud_layout.h"
  #include "game/titles/ff13/ui/ff13_gui.h"
@@ -252,7 +516,30 @@ index 4e0319f..f9fea30 100644
  #include "game/titles/ff13/ui/menu/menu_chrome.h"
  #include "game/titles/ff13/ui/menu/menu_layout.h"
  #include "game/titles/ff13/ui/menu/menu_list_clip.h"
-@@ -136,12 +137,14 @@ void Prepare(const ImageView& image) {
+ #include "patch/detour32.h"
++#include "settings/graphics_settings.h"
+ 
+ #include <windows.h>
+ 
+@@ -91,6 +93,7 @@ void __fastcall PartyStatusStripDrawHook(
+     const auto aspect = display::CurrentAspectRatio();
+     const auto* const node = static_cast<const GuiNode*>(nodePtr);
+     if (!aspect.valid || aspect.safeScaleX >= 1.0f || !node || matrix ||
++        settings::CenterHudEnabled() ||
+         node->resourceId != 907 ||
+         VtableRva(node, g_imageBase) != kSharedOverlayVtableRva) {
+         g_partyStatusStripDraw(nodePtr, matrix);
+@@ -118,7 +121,8 @@ void __fastcall PartyStatusStripDrawHook(
+ 
+ bool RegisterProductUpdatePatch(patch::Transaction& calls,
+                                 const ImageView& image) {
+-    return menu_layout::RegisterProductUpdatePatch(calls, image);
++    return menu_layout::RegisterProductUpdatePatch(calls, image) &&
++        hud_clip::RegisterProductDrawPatch(calls);
+ }
+ 
+ bool RegisterNodeTransformCall(patch::Transaction& calls,
+@@ -136,12 +140,14 @@ void Prepare(const ImageView& image) {
      menu_chrome::Prepare(image);
      menu_layout::Prepare(image);
      battle_hud_layout::Prepare(image);
@@ -263,11 +550,11 @@ index 4e0319f..f9fea30 100644
  bool InstallDetours(const ImageView& image) {
      return menu_chrome::InstallDetour(image) &&
          battle_hud_layout::InstallDetour(image) &&
-+        hud_clip::InstallDetour(image) &&
++        hud_clip::InstallDetours(image) &&
          g_listCursorDetour.Install(
              "ff13-list-cursor-anchor", Target(image, kListCursorRva),
              reinterpret_cast<void*>(&LocalCursorHook<&g_listCursor>),
-@@ -177,6 +180,7 @@ bool InstallDetours(const ImageView& image) {
+@@ -177,6 +183,7 @@ bool InstallDetours(const ImageView& image) {
  }
  
  void Revert() {
@@ -275,30 +562,259 @@ index 4e0319f..f9fea30 100644
      battle_hud_layout::Revert();
      menu_list_clip::Revert();
      g_partyStatusStripDrawDetour.RevertAndClear(g_partyStatusStripDraw);
-@@ -190,7 +194,8 @@ void Revert() {
+@@ -190,7 +197,12 @@ void Revert() {
  
  bool ActiveGuiListScissorRect(const display::ScissorRect& source,
                               display::ScissorRect& output) {
 -    return menu_list_clip::ActiveRect(source, output);
 +    return hud_clip::ActiveRect(source, output) ||
 +        menu_list_clip::ActiveRect(source, output);
++}
++
++void ConstrainScissorRect(display::ScissorRect& rect) {
++    hud_clip::Constrain(rect);
  }
  
  } // namespace novafix::game::ff13_ui::menu_aspect
+diff --git a/src/game/titles/ff13/ui/menu/menu_aspect.h b/src/game/titles/ff13/ui/menu/menu_aspect.h
+index bb5b537..e852828 100644
+--- a/src/game/titles/ff13/ui/menu/menu_aspect.h
++++ b/src/game/titles/ff13/ui/menu/menu_aspect.h
+@@ -25,5 +25,7 @@ bool InstallDetours(const ImageView& image);
+ void Revert();
+ bool ActiveGuiListScissorRect(const display::ScissorRect& source,
+                               display::ScissorRect& output);
++// Keeps a back-buffer scissor inside the 16:9 area while it is being clipped.
++void ConstrainScissorRect(display::ScissorRect& rect);
+ 
+ } // namespace novafix::game::ff13_ui::menu_aspect
 diff --git a/src/game/titles/ff13/ui/menu/menu_layout.cpp b/src/game/titles/ff13/ui/menu/menu_layout.cpp
-index b172dc9..dd5c703 100644
+index b172dc9..4529032 100644
 --- a/src/game/titles/ff13/ui/menu/menu_layout.cpp
 +++ b/src/game/titles/ff13/ui/menu/menu_layout.cpp
-@@ -611,7 +611,8 @@ int __fastcall MenuProductUpdateHook(void* productPtr, void*, float delta) {
-                 if (root && !root->parent &&
-                     VtableRva(root, g_imageBase) == kNodeGroupVtableRva) {
-                     g_menuColumnUpdate.subLocationRoot = root;
--                    g_menuColumnUpdate.subLocationRightOffset = gutterX;
-+                    g_menuColumnUpdate.subLocationRightOffset =
-+                        HudHorizontalGutter(aspect);
-                     g_menuColumnUpdate.subLocationBottomOffset = gutterY;
-                 }
-             }
+@@ -25,6 +25,10 @@ namespace {
+ constexpr std::uint32_t kMinimapProductVtableRva          = Rva(0x11569D0u);
+ constexpr std::uint32_t kFieldMapProductVtableRva         = Rva(0x11550D0u);
+ constexpr std::uint32_t kFieldMapLegendVtableRva          = Rva(0x119ED78u);
++constexpr std::uint32_t kMenuArtVtableRva                 = Rva(0x119CD58u);
++constexpr std::uint32_t kMissionSummaryProductVtableRva   = Rva(0x1155DE8u);
++constexpr std::uint32_t kShopVisualsVtableRva             = Rva(0x119E170u);
++constexpr std::uint32_t kGameOverProductVtableRva         = Rva(0x1149C40u);
+ constexpr std::uint32_t kMissionRowVtableRva              = Rva(0x11528A8u);
+ constexpr std::uint32_t kMissionScrollbarVtableRva        = Rva(0x119DE00u);
+ constexpr std::uint32_t kDatalogArticleProductVtableRva   = Rva(0x11990E8u);
+@@ -53,6 +57,8 @@ constexpr std::uint32_t kNodeTransformCallRva             = Rva(0x8D86E3u);
+ 
+ constexpr std::size_t kPartyStatusRootOffset   = 0x90u;
+ constexpr std::size_t kFieldMapLegendOffset    = 0x138u;
++constexpr float kFieldMapLegendFadeWidth       = 360.0f;
++constexpr int kShopBackdropId                  = 1369;
+ constexpr std::size_t kMissionScrollbarOffset  = 0x9Cu;
+ constexpr std::size_t kProductUpdateVtableSlot = 0xF8u / sizeof(void*);
+ static_assert(kProductUpdateVtableSlot * sizeof(void*) == 0xF8u);
+@@ -180,6 +186,11 @@ struct MenuColumnUpdateContext {
+     float fieldMapWidthScale{1.0f};
+     float fieldMapHeightScale{1.0f};
+     float fieldMapLeftOffset{};
++    const GuiNode* missionSummaryRoot{};
++    bool gameOver{};
++    const GuiNode* fieldMapRoot{};
++    const GuiNode* fieldMapLegend{};
++    GuiNode* fieldMapLegendFade{};
+     GuiNode* missionList{};
+     GuiNode* missionHeader{};
+     GuiNode* missionScrollbar{};
+@@ -342,7 +353,7 @@ void CapturePartyStatus(GuiProduct* product, MenuColumnUpdateContext& context) {
+         context.partyStatusRoot = statusRoot;
+         context.partyStatusBottomOffset = gutterY;
+     }
+-    if (context.aspect.safeScaleX >= 1.0f) return;
++    if (HudHorizontalGutter(context.aspect) == 0.0f) return;
+ 
+     GuiNode* statusGroup = nullptr;
+     GuiNode* child = statusRoot->firstChild;
+@@ -424,6 +435,11 @@ void CaptureFieldMapLayout(GuiProduct* product, MenuColumnUpdateContext& context
+         return;
+     }
+     context.fieldMapLeftGroups = {sidebar, legend};
++    context.fieldMapRoot = root;
++    context.fieldMapLegend = legend;
++    if (settings::CenterHudEnabled()) {
++        context.fieldMapLegendFade = sidebar->firstChild;
++    }
+     context.fieldMapLeftOffset = HorizontalColumnOffset(
+         context.aspect, ColumnSide::Left);
+ }
+@@ -478,13 +494,21 @@ void CaptureMissionListLayout(GuiProduct* product,
+     context.missionList = list;
+     context.missionHeader = header;
+     context.missionHeaderTexts = g_missionListCache.labels;
+-    context.missionGutter = HorizontalGutter(context.aspect);
++    context.missionGutter = HudHorizontalGutter(context.aspect);
+     context.missionExpansion =
+         static_cast<float>(width - kMissionCollapsedWidth) /
+         static_cast<float>(kMissionExpandedWidth - kMissionCollapsedWidth);
+     context.missionScrollbar = g_missionListCache.scrollbar;
+ }
+ 
++bool HasShopBackdrop(const GuiProduct* product) {
++    const GuiNode* const root = product->root;
++    const GuiNode* const container = root ? root->firstChild : nullptr;
++    const GuiNode* const backdrop = container ? container->firstChild : nullptr;
++    return backdrop && backdrop->resourceId == kShopBackdropId &&
++        VtableRva(backdrop, g_imageBase) == kNodeGroupVtableRva;
++}
++
+ void CaptureShopSelection(GuiProduct* product, MenuColumnUpdateContext& context) {
+     context.shopDescription = Field<GuiNode*>(product, 0x90u);
+     context.shopVisuals = Field<GuiNode*>(product, 0x94u);
+@@ -583,7 +607,9 @@ int __fastcall MenuProductUpdateHook(void* productPtr, void*, float delta) {
+         const bool shopScreen =
+             activeRva == kShopSelectionProductVtableRva ||
+             activeRva == kShopItemsProductVtableRva;
+-        const float gutterX = HorizontalGutter(aspect);
++        const bool centered =
++            settings::CenterHudEnabled() && aspect.safeScaleX < 1.0f;
++        const float gutterX = HudHorizontalGutter(aspect);
+         const float gutterY = VerticalGutter(aspect);
+         bool matchedProduct = true;
+ 
+@@ -618,11 +644,16 @@ int __fastcall MenuProductUpdateHook(void* productPtr, void*, float delta) {
+             break;
+ 
+         case kShopChromeProductVtableRva:
+-            g_menuColumnUpdate.shopChrome = shopScreen;
++            // Stock layout: only while the shop itself has the focus. Behind
++            // dialogs and in the upgrade menu the backdrop shrinks to 16:9.
++            g_menuColumnUpdate.shopChrome =
++                shopScreen || (centered && HasShopBackdrop(product));
+             break;
+ 
+         case kShopSelectionProductVtableRva:
+-            if (shopScreen) CaptureShopSelection(product, g_menuColumnUpdate);
++            if (shopScreen || centered) {
++                CaptureShopSelection(product, g_menuColumnUpdate);
++            }
+             break;
+ 
+         case kHelpProductVtableRva:
+@@ -689,6 +720,15 @@ int __fastcall MenuProductUpdateHook(void* productPtr, void*, float delta) {
+             if (gutterX > 0.0f) g_menuColumnUpdate.settingsChoiceGutter = gutterX;
+             break;
+ 
++        case kMissionSummaryProductVtableRva:
++            g_menuColumnUpdate.missionSummaryRoot = product->root;
++            break;
++
++        case kGameOverProductVtableRva:
++            g_menuColumnUpdate.gameOver = centered;
++            matchedProduct = centered;
++            break;
++
+         case kParadigmDeckProductVtableRva:
+             if (gutterX > 0.0f) g_menuColumnUpdate.paradigmDeckGutter = gutterX;
+             break;
+@@ -886,15 +926,25 @@ void* __fastcall NodeTransformHook(void* nodePtr, void*, float delta) {
+ 
+     // Shop layers.
+     const bool shopChromeNode = ctx.shopChrome && BelongsToProduct(node, ctx.product);
+-    const bool shopBackground = shopChromeNode && isGroup && nodeId == 1369;
++    const bool shopBackground = shopChromeNode && isGroup &&
++        nodeId == kShopBackdropId;
+     const bool shopHeader = shopChromeNode && isGroup && nodeId == 60;
+     const bool shopThemeBackground = IsShopThemeBackground(node, vtableRva, ctx);
+     const bool shopSelectionBackground = ctx.shopVisuals &&
+         node->parent == ctx.shopVisuals && isGroup &&
+         (nodeId == 1599 || nodeId == 1463);
+     const bool shopFill = shopBackground || shopSelectionBackground;
+-    const bool shopFooterLine = shopChromeNode && isSharedOverlay && nodeId == 1477;
+-    const bool shopHelpLine = (ctx.shopHelpRoot || shopChromeNode) &&
++    // Shop and upgrade art runs past 16:9; 1594 is the description's frame.
++    const bool shopArt =
++        (shopChromeNode && isGroup && nodeId == 1935) ||
++        (ctx.shopTheme && node->parent == ctx.shopTheme) ||
++        (node->parent && nodeId != 1594 &&
++         VtableRva(node->parent, g_imageBase) == kShopVisualsVtableRva);
++    const bool stretchLines = HudHorizontalGutter(aspect) > 0.0f;
++    const bool shopFooterLine = stretchLines && shopChromeNode &&
++        isSharedOverlay && nodeId == 1477;
++    const bool shopHelpLine = stretchLines &&
++        (ctx.shopHelpRoot || shopChromeNode) &&
+         isBacking && nodeId == 61 && BelongsToProduct(node, ctx.product);
+     const bool shopFooter = shopChromeNode &&
+         ((isGroup && nodeId == 1473) ||
+@@ -907,7 +957,17 @@ void* __fastcall NodeTransformHook(void* nodePtr, void*, float delta) {
+     const bool fieldMapFilterBacking =
+         ContainsNode(ctx.fieldMapFilterBackings, node);
+     const bool fieldMapLeftGroup = ContainsNode(ctx.fieldMapLeftGroups, node);
++    const bool fieldMapLegendFade = node == ctx.fieldMapLegendFade;
++    const bool fieldMapPicture = ctx.fieldMapRoot && nodeId == -1 &&
++        node->parent == ctx.fieldMapRoot && node != ctx.fieldMapLegend &&
++        (isBacking || vtableRva == kFieldMapLegendVtableRva);
+ 
++    // The shade and silhouettes behind the mission summary run past its edge.
++    const bool missionSummaryArt = ctx.missionSummaryRoot && isGroup &&
++        nodeId == 0 && node->parent == ctx.missionSummaryRoot;
++    // Its shade is 1600 wide and ends visibly on wider screens.
++    const bool gameOverShade = ctx.gameOver && isGroup && nodeId == 175 &&
++        BelongsToProduct(node, ctx.product);
+     const bool missionNode = ctx.missionList != nullptr;
+     const bool missionHeaderPanel = missionNode &&
+         node->parent == ctx.missionHeader && isBacking &&
+@@ -956,7 +1016,19 @@ void* __fastcall NodeTransformHook(void* nodePtr, void*, float delta) {
+         node == chrome.headerBacking || node == chrome.footerBacking ||
+         partyStatusBacking || fieldMapBacking || sharedOverlay ||
+         loadingGrid || loadingDimming || shopFill ||
+-        shopFooterLine || shopHelpLine;
++        shopFooterLine || shopHelpLine || gameOverShade;
++
++    if (widen || backdrop || loadingImage || shopThemeBackground || shopArt ||
++        fieldMapPicture || fieldMapLegendFade || missionSummaryArt ||
++        vtableRva == kMenuArtVtableRva) {
++        node->dirtyFlags |= kNodeFlagFullWidth;
++    } else if ((node->dirtyFlags & kNodeFlagDirty) != 0u ||
++               (node->parent && (node->parent->dirtyFlags &
++                                 kNodeFlagPropagate) != 0u)) {
++        // A node keeps its widened matrix until the game rebuilds it, for
++        // instance behind a dialog, so it keeps the mark as well.
++        node->dirtyFlags &= ~kNodeFlagFullWidth;
++    }
+ 
+     const float offset = ResolveVerticalOffset(
+         node, ctx, chrome, loadingIndicator, loadingStart,
+@@ -977,6 +1049,7 @@ void* __fastcall NodeTransformHook(void* nodePtr, void*, float delta) {
+         widen || backdrop || titleLogoModel || fieldMapFilterBacking ||
+         loadingLowerDimmingStrip || shopThemeBackground ||
+         paradigmSelectionEffect || loadingImage || loadingIndicator ||
++        fieldMapLegendFade ||
+         articlePanel != PanelEdge::None || settingsPanel != PanelEdge::None ||
+         settingsChoicePanel || paradigmDeckPanel != PanelEdge::None ||
+         paradigmRolesPanel != PanelEdge::None ||
+@@ -1007,7 +1080,7 @@ void* __fastcall NodeTransformHook(void* nodePtr, void*, float delta) {
+             ? ctx.partyWidthScale
+             : fieldMapBacking ? ctx.fieldMapWidthScale
+             : (sharedOverlay || loadingGrid || loadingDimming ||
+-               shopFill || shopFooterLine || shopHelpLine)
++               shopFill || shopFooterLine || shopHelpLine || gameOverShade)
+                 ? 1.0f / aspect.safeScaleX
+             : chrome.widthScale;
+         ScaleNodeX(node, widthScale);
+@@ -1021,6 +1094,15 @@ void* __fastcall NodeTransformHook(void* nodePtr, void*, float delta) {
+     if (fieldMapBacking || fieldMapFilterBacking) {
+         ScaleNodeY(node, ctx.fieldMapHeightScale);
+     }
++    if (fieldMapLegendFade) {
++        // Covers the map left of the centred legend as well.
++        const float gutter = HorizontalGutter(aspect);
++        const float scale = 1.0f + gutter / kFieldMapLegendFadeWidth;
++        node->worldMatrix[0] *= scale;
++        node->worldMatrix[4] *= scale;
++        node->worldMatrix[8] *= scale;
++        node->WorldX() -= gutter;
++    }
+     if (titleLogoModel) {
+         ScaleNodeXY(node, aspect.safeScaleX, aspect.safeScaleY);
+     }
 diff --git a/src/game/titles/ff13/ui/minimap_layout.h b/src/game/titles/ff13/ui/minimap_layout.h
 index 7e1546a..6def482 100644
 --- a/src/game/titles/ff13/ui/minimap_layout.h
