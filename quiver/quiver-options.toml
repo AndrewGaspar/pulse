@@ -263,12 +263,13 @@ apply = "restart"
 
 [option."Quality.AntiAliasing"]
 type = "enum"
-label = "Anti-aliasing (MSAA)"
+label = "Anti-aliasing"
+help = "DLAA is smoother and steadier, above all on hair and grass. It needs an NVIDIA RTX card; without one the game uses 4x MSAA."
 values = [
-  { value = "2", label = "2x" },
-  { value = "4", label = "4x" },
-  { value = "8", label = "8x" },
-  { value = "16", label = "16x", level = "advanced" },
+  { value = "2", label = "2x MSAA" },
+  { value = "4", label = "4x MSAA" },
+  { value = "8", label = "8x MSAA" },
+  { value = "DLAA", label = "DLAA" },
 ]
 apply = "restart"
 

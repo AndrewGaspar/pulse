@@ -1,0 +1,762 @@
+From c13dd81c8dfaf8d6d044e50c56efa1af889db3ef Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:31:20 -0700
+Subject: [PATCH 5/5] [d3d9] DLAA: hair, depth of field, HDR marks and frames
+ without Present
+
+What else the game needs once its multisampling is gone:
+- Alpha to coverage (hair, lashes, some leaves) becomes an alpha test
+  against a reference that differs for each pixel and frame. A plain alpha
+  test drew every faint strand solid
+- The depth of field picks its picture by a depth that moves with the
+  jitter. It now gets one made from a value smoothed over time
+- Marks of an HDR mod in the scene's alpha (below 0, above 1) are smoothed
+  over time. All other alpha stays as drawn
+- A frame can begin without a Present before it: NovaFix leaves some out at
+  the end of a cutscene's shot. The first picture after them had no DLAA
+- Test settings dither, focus, marks; log columns shown, focus, dithered;
+  dumps of the finished HDR picture
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_device.cpp                |  18 ++-
+ src/d3d9/d3d9_pulse.cpp                 | 172 ++++++++++++++++++++----
+ src/d3d9/d3d9_pulse.h                   |  23 +++-
+ src/d3d9/d3d9_shader.cpp                |  48 ++++++-
+ src/d3d9/d3d9_shader.h                  |   5 +-
+ src/d3d9/d3d9_state.h                   |   4 +-
+ src/d3d9/meson.build                    |   1 +
+ src/d3d9/shaders/d3d9_pulse_focus.comp  |  62 +++++++++
+ src/d3d9/shaders/d3d9_pulse_output.comp |  54 +++++++-
+ 9 files changed, 347 insertions(+), 40 deletions(-)
+ create mode 100644 src/d3d9/shaders/d3d9_pulse_focus.comp
+
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 2f02cf47..49348528 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -2522,6 +2522,7 @@ namespace dxvk {
+         case D3DRS_ALPHAREF:
+           m_pushData.shared.alphaRef = Value;
+           m_dirty.set(D3D9DeviceDirtyFlag::PushDataShared);
++          m_dirty.set(D3D9DeviceDirtyFlag::AlphaTestState);
+           break;
+ 
+         case D3DRS_TEXTUREFACTOR:
+@@ -7217,7 +7218,18 @@ namespace dxvk {
+     if (m_alphaTestEnabled)
+       alphaOp = DecodeCompareOp(D3DCMPFUNC(rs[D3DRS_ALPHAFUNC]));
+ 
+-    if (m_specData.setAlphaCompareOp(alphaOp))
++    const bool dither = m_alphaTestEnabled && m_pulse && m_pulse->DitherAlpha();
++    const uint8_t alphaRef = dither ? m_pulse->DitherOffset() : uint8_t(rs[D3DRS_ALPHAREF]);
++
++    if (dither)
++      alphaOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
++
++    if (m_pushData.shared.alphaRef != alphaRef) {
++      m_pushData.shared.alphaRef = alphaRef;
++      m_dirty.set(D3D9DeviceDirtyFlag::PushDataShared);
++    }
++
++    if (m_specData.setAlphaCompareOp(alphaOp, dither))
+       m_dirty.set(D3D9DeviceDirtyFlag::SpecializationEntries);
+   }
+ 
+@@ -7930,7 +7942,7 @@ namespace dxvk {
+       m_pulse = std::make_unique<D3D9Pulse>(this);
+ 
+     m_shaderOptions.forceSamplerTypeSpecConstants = m_d3d9Options.forceSamplerTypeSpecConstants;
+-    m_shaderOptions.adjustPosition = m_d3d9Options.pulse;
++    m_shaderOptions.pulse = m_d3d9Options.pulse ? 2u : 0u;
+   }
+ 
+ 
+@@ -8063,7 +8075,7 @@ namespace dxvk {
+     auto hasher = dxbc_spv::util::md5::Hasher();
+     hasher.update(pShaderBytecode, bytecodeLength);
+     // Same keys as an unmodified build when nothing is added
+-    hasher.update(&m_shaderOptions, m_shaderOptions.adjustPosition ? 4u : 3u);
++    hasher.update(&m_shaderOptions, m_shaderOptions.pulse ? 4u : 3u);
+     auto digest = hasher.finalize();
+ 
+     VkShaderStageFlagBits vkShaderStage = ShaderType == D3D9ShaderType::PixelShader ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+diff --git a/src/d3d9/d3d9_pulse.cpp b/src/d3d9/d3d9_pulse.cpp
+index 0ca6016e..09c39cee 100644
+--- a/src/d3d9/d3d9_pulse.cpp
++++ b/src/d3d9/d3d9_pulse.cpp
+@@ -10,6 +10,7 @@
+ #include "../dxvk/dxvk_shader_spirv.h"
+ 
+ #include <algorithm>
++#include <d3d9_pulse_focus.h>
+ #include <d3d9_pulse_input.h>
+ #include <d3d9_pulse_motion.h>
+ #include <d3d9_pulse_output.h>
+@@ -163,6 +164,8 @@ namespace dxvk {
+             if (name == "isUseInstancing")      info.instanceBool = reg;
+           } else if (set == 2u) {
+             info.floatEnd = std::max<uint16_t>(info.floatEnd, reg + regs);
++            if (name == "FarLimit")             info.farLimit = reg;
++            if (name == "ScaleBias")            info.scaleBias = reg;
+             if (name == "worldMatrix")          info.world = reg;
+             if (name == "worldViewMatrix")      info.worldView = reg;
+             if (name == "worldViewProjMatrix")  { info.wvp = reg; info.kind = PulseVsKind::Scene; }
+@@ -172,6 +175,8 @@ namespace dxvk {
+             if (name == "s_viewProjectionMatrix") { info.viewProj = reg; info.kind = PulseVsKind::Effect; }
+             if (name == "viewITMatrix")         info.viewIT = reg;
+             if (name == "jointMatrices")        { info.joints = reg; info.jointCount = regs; }
++          } else if (set == 3u) {
++            if (name == "depthSampler")         info.depthSampler = reg;
+           }
+         }
+ 
+@@ -257,11 +262,11 @@ namespace dxvk {
+       std::fprintf(m_rec, " v%u=%zx:%u:%u:%lx", i, size_t(vb.vertexBuffer.ptr()), vb.offset, vb.stride, state.streamFreq[i]);
+     }
+ 
+-    std::fprintf(m_rec, " ib=%zx g=%u,%d,%u,%u,%u,%u z=%lu,%lu,%lu bl=%lu,%lu,%lu at=%lu cull=%lu cw=%lx,%lx sc=%lu",
++    std::fprintf(m_rec, " ib=%zx g=%u,%d,%u,%u,%u,%u z=%lu,%lu,%lu bl=%lu,%lu,%lu at=%lu,%lu,%lu,%lx cull=%lu cw=%lx,%lx sc=%lu",
+       size_t(state.indices.ptr()), uint32_t(draw.prim), draw.baseVertex, draw.minVertex, draw.vertexCount, draw.start, draw.primCount,
+       rs[D3DRS_ZENABLE], rs[D3DRS_ZWRITEENABLE], rs[D3DRS_ZFUNC],
+       rs[D3DRS_ALPHABLENDENABLE], rs[D3DRS_SRCBLEND], rs[D3DRS_DESTBLEND],
+-      rs[D3DRS_ALPHATESTENABLE], rs[D3DRS_CULLMODE], rs[D3DRS_COLORWRITEENABLE], rs[D3DRS_COLORWRITEENABLE1], rs[D3DRS_SCISSORTESTENABLE]);
++      rs[D3DRS_ALPHATESTENABLE], rs[D3DRS_ALPHAFUNC], rs[D3DRS_ALPHAREF], rs[D3DRS_ADAPTIVETESS_Y], rs[D3DRS_CULLMODE], rs[D3DRS_COLORWRITEENABLE], rs[D3DRS_COLORWRITEENABLE1], rs[D3DRS_SCISSORTESTENABLE]);
+ 
+     std::fprintf(m_rec, " tx=");
+     for (uint32_t i = 0; i < 6; i++) {
+@@ -309,6 +314,9 @@ namespace dxvk {
+         if (n == "jitter")     s.jitter = int(a);
+         if (n == "jittersign") s.jitterSign = a;
+         if (n == "motion")     s.motion = int(a);
++        if (n == "focus")      s.focus = int(a);
++        if (n == "marks")      s.marks = int(a);
++        if (n == "dither")     s.dither = int(a);
+         if (n == "view")       s.view = int(a);
+         if (n == "scale")      s.viewScale = a;
+         if (n == "cameraonly") s.cameraOnly = int(a);
+@@ -452,7 +460,9 @@ namespace dxvk {
+   void D3D9Pulse::ReleaseTargets() {
+     m_objectRt = nullptr; m_viewRt = nullptr;
+     m_objectTex = nullptr; m_motionTex = nullptr; m_viewTex = nullptr;
+-    m_resultTex = nullptr;
++    m_resultTex = { };
++    m_focusTex = { };
++    m_focusDepth = nullptr;
+   }
+ 
+ 
+@@ -666,11 +676,19 @@ namespace dxvk {
+     auto rt = state.renderTargets[0].ptr();
+     bool scene = false;
+ 
+-    if (vs && (vs->kind == PulseVsKind::Scene || vs->kind == PulseVsKind::Effect) && !m_sceneDone && rt && state.depthStencil != nullptr) {
++    if (vs && (vs->kind == PulseVsKind::Scene || vs->kind == PulseVsKind::Effect) && rt && state.depthStencil != nullptr) {
+       auto desc = rt->GetCommonTexture()->Desc();
+       scene = desc->Width == m_screenW && desc->Height == m_screenH;
+ 
+-      if (scene && EnumerateFormat(D3DFMT_R32F) == desc->Format && vs->kind == PulseVsKind::Scene && vs->world >= 0 && vs->wvp >= 0) {
++      bool prePass = scene && EnumerateFormat(D3DFMT_R32F) == desc->Format && vs->kind == PulseVsKind::Scene && vs->world >= 0 && vs->wvp >= 0;
++
++      // NovaFix does not present the last frames of a cutscene's shot, so the next frame starts without a Present
++      if (m_sceneDone && prePass && rt == m_depth.ptr())
++        NextFrame(false);
++
++      scene &= !m_sceneDone;
++
++      if (scene && prePass) {
+         if (!m_prePass) {
+           StartPrePass(vs);
+           m_depth = rt;
+@@ -694,10 +712,76 @@ namespace dxvk {
+     }
+ 
+     SetSceneDraw(scene);
++
++    // The game draws hair, lashes and leaves with alpha to coverage. With one sample that would be a plain alpha test
++    const auto& rs = state.renderStates;
++    bool dither = scene && m_dlaa && m_set.dither && rt == m_scene.ptr() && rs[D3DRS_ALPHATESTENABLE]
++      && rs[D3DRS_ADAPTIVETESS_Y] == DWORD(D3D9Format::ATOC);
++
++    if (dither != m_ditherAlpha || (dither && m_ditherFrame != m_frame)) {
++      m_ditherAlpha = dither;
++      m_ditherFrame = m_frame;
++      m_device->m_dirty.set(D3D9DeviceDirtyFlag::AlphaTestState);
++    }
++
++    m_dithered += dither;
++
++    if (m_sceneDone && m_sentFrame == m_frame && m_set.focus) {
++      auto ps = Find(state.pixelShader.ptr());
++      if (ps && ps->farLimit >= 0 && ps->scaleBias >= 0 && ps->depthSampler >= 0)
++        SmoothFocus(ps);
++    }
++  }
++
++
++  void D3D9Pulse::SmoothFocus(const PulseShaderInfo* ps) {
++    IDirect3DBaseTexture9* base = m_device->m_state.textures[ps->depthSampler];
++    auto depth = base ? GetCommonTexture(base) : nullptr;
++    auto scaleBias = m_device->m_state.psConsts->fConsts[ps->scaleBias];
++
++    if (!depth || depth->GetType() != D3DRTYPE_TEXTURE || depth->Desc()->Format != EnumerateFormat(D3DFMT_R32F) || scaleBias.x == 0.0f
++     || depth->Desc()->Width != m_linkFormat.width || depth->Desc()->Height != m_linkFormat.height)
++      return;
++
++    uint32_t width = depth->Desc()->Width, height = depth->Desc()->Height;
++
++    if (m_focusDepth == nullptr) {
++      if (FAILED(CreateStorageTexture(width, height, D3DFMT_R32F, &m_focusTex[0]))
++       || FAILED(CreateStorageTexture(width, height, D3DFMT_R32F, &m_focusTex[1]))
++       || FAILED(CreateStorageTexture(width, height, D3DFMT_R32F, &m_focusDepth))) {
++        m_set.focus = 0;
++        return;
++      }
++      m_focusFrame = ~0u;
++    }
++
++    struct { uint32_t size[2]; float scale, bias; uint32_t reset; } args =
++      { { width, height }, scaleBias.x, scaleBias.y, m_cut || m_focusFrame + 1u != m_frame };
++
++    if (m_focusCs == nullptr)
++      m_focusCs = CreateShader("Pulse focus", d3d9_pulse_focus, 3u, 2u, sizeof(args));
++
++    if (m_focusFrame != m_frame)
++      std::swap(m_focusTex[0], m_focusTex[1]);
++
++    m_focusFrame = m_frame;
++
++    Dispatch(m_focusCs, 3u, { depth, CommonTexture(MotionTarget()), CommonTexture(m_focusTex[1].ptr()),
++      CommonTexture(m_focusTex[0].ptr()), CommonTexture(m_focusDepth.ptr()) }, &args, sizeof(args), width, height);
++
++    m_focusSampler = ps->depthSampler;
++    m_savedDepth = base;
++    m_device->SetTexture(m_focusSampler, m_focusDepth.ptr());
+   }
+ 
+ 
+   void D3D9Pulse::EndDraw() {
++    if (m_focusSampler >= 0) {
++      m_device->SetTexture(m_focusSampler, m_savedDepth.ptr());
++      m_savedDepth = nullptr;
++      m_focusSampler = -1;
++    }
++
+     if (!m_vsConstants)
+       return;
+ 
+@@ -758,33 +842,40 @@ namespace dxvk {
+ 
+     D3DFORMAT format = hdr ? D3DFMT_A16B16G16R16F : D3DFMT_A8B8G8R8;
+ 
+-    if (m_resultTex != nullptr) {
+-      auto old = CommonTexture(m_resultTex.ptr())->Desc();
+-      if (old->Width != desc->Width || old->Height != desc->Height || old->Format != EnumerateFormat(format))
+-        m_resultTex = nullptr;
+-    }
++    // The last frame's is only needed for its alpha, in HDR
++    for (uint32_t i = 0; i < (hdr ? 2u : 1u); i++) {
++      auto& texture = m_resultTex[i];
+ 
+-    if (m_resultTex == nullptr && FAILED(CreateStorageTexture(desc->Width, desc->Height, format, &m_resultTex)))
+-      return;
++      if (texture != nullptr) {
++        auto old = CommonTexture(texture.ptr())->Desc();
++        if (old->Width != desc->Width || old->Height != desc->Height || old->Format != EnumerateFormat(format))
++          texture = nullptr;
++      }
++
++      if (texture == nullptr && FAILED(CreateStorageTexture(desc->Width, desc->Height, format, &texture)))
++        return;
++    }
+ 
+     // The HDR scene has white at 0.75 and lamps up to about 4. In linear light, or with less room
+     // above white, DLSS makes small lamps darker (preset K most of all)
+     float scale = !hdr ? 1.0f : m_set.linear ? 0.75f : m_set.hdrScale;
+-    struct { uint32_t size[2], linear; float scale; } args = { { desc->Width, desc->Height }, uint32_t(m_set.linear), scale };
++    bool reset = m_cut || m_sentFrame + 1u != m_frame;
++    struct { uint32_t size[2], linear; float scale; uint32_t marks; } args =
++      { { desc->Width, desc->Height }, uint32_t(m_set.linear), scale, hdr && m_set.marks ? (reset ? 2u : 1u) : 0u };
+ 
+     if (m_inputCs == nullptr) {
+-      m_inputCs = CreateShader("Pulse input", d3d9_pulse_input, 2u, 3u, sizeof(args));
+-      m_outputCs = CreateShader("Pulse output", d3d9_pulse_output, 2u, 1u, sizeof(args));
++      m_inputCs = CreateShader("Pulse input", d3d9_pulse_input, 2u, 3u, 16u);
++      m_outputCs = CreateShader("Pulse output", d3d9_pulse_output, 5u, 1u, sizeof(args));
+     }
+ 
+     const auto& view = m_link->GetView(0);
+ 
+     Dispatch(m_inputCs, 2u, { scene, m_depth->GetCommonTexture(), CommonTexture(view.color.ptr()),
+-      CommonTexture(view.depth.ptr()), CommonTexture(view.output.ptr()) }, &args, sizeof(args), desc->Width, desc->Height);
++      CommonTexture(view.depth.ptr()), CommonTexture(view.output.ptr()) }, &args, 16u, desc->Width, desc->Height);
+ 
+     PulseJob job = { };
+     job.type = PulseJobDlaa;
+-    job.reset = m_cut || m_sentFrame + 1u != m_frame;
++    job.reset = reset;
+     job.jitter[0] = m_jitterPixels[0] * m_set.jitterSign;
+     job.jitter[1] = m_jitterPixels[1] * m_set.jitterSign;
+ 
+@@ -793,11 +884,15 @@ namespace dxvk {
+ 
+     m_sentFrame = m_frame;
+ 
+-    Dispatch(m_outputCs, 2u, { CommonTexture(view.output.ptr()), scene, CommonTexture(m_resultTex.ptr()) },
++    if (hdr)
++      std::swap(m_resultTex[0], m_resultTex[1]);
++
++    Dispatch(m_outputCs, 5u, { CommonTexture(view.output.ptr()), scene, m_depth->GetCommonTexture(), CommonTexture(MotionTarget()),
++      CommonTexture(hdr ? m_resultTex[1].ptr() : view.output.ptr()), CommonTexture(m_resultTex[0].ptr()) },
+       &args, sizeof(args), desc->Width, desc->Height);
+ 
+     Com<IDirect3DSurface9> result;
+-    m_resultTex->GetSurfaceLevel(0, &result);
++    m_resultTex[0]->GetSurfaceLevel(0, &result);
+     m_busy = true;
+     m_device->StretchRect(result.ptr(), nullptr, m_scene.ptr(), nullptr, D3DTEXF_NONE);
+     m_busy = false;
+@@ -845,7 +940,13 @@ namespace dxvk {
+       std::vector<uint8_t> line(desc.Width);
+       for (uint32_t y = 0; y < desc.Height; y++) {
+         auto p = reinterpret_cast<const uint8_t*>(rect.pBits) + y * rect.Pitch;
+-        for (uint32_t x = 0; x < desc.Width; x++) line[x] = p[4u * x + 1u];
++        for (uint32_t x = 0; x < desc.Width; x++) {
++          if (desc.Format != D3DFMT_A16B16G16R16F) { line[x] = p[4u * x + 1u]; continue; }
++          uint16_t half;    // HDR: 1.0 is 80 nits, 255 becomes 1000 nits
++          std::memcpy(&half, p + 8u * x + 2u, sizeof(half));
++          float value = (half & 0x8000u) ? 0.0f : std::ldexp(half < 0x400u ? float(half) : float((half & 0x3ffu) | 0x400u), int(std::max(half >> 10u, 1)) - 25);
++          line[x] = uint8_t(std::min(std::pow(value / 12.5f, 1.0f / 2.2f), 1.0f) * 255.0f + 0.5f);
++        }
+         std::fwrite(line.data(), 1, line.size(), f);
+       }
+       std::fclose(f);
+@@ -917,9 +1018,7 @@ namespace dxvk {
+         std::fclose(f);
+       }
+ 
+-      m_dumpIndex++;
+-      if (!--m_dumpLeft)
+-        std::rename("pulse_dump.txt", "pulse_dump_done.txt");
++      m_dumpFrame = m_frame;
+     }
+   }
+ 
+@@ -941,6 +1040,17 @@ namespace dxvk {
+ 
+       if (m_dumpLeft && m_set.back)
+         DumpBackBuffer(pChain);
++
++      // What became of the scene that was saved in this frame
++      if (m_dumpFrame == m_frame && m_dumpLeft && !m_set.back) {
++        Com<IDirect3DSurface9> back;
++        if (SUCCEEDED(pChain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &back)))
++          Dump("screen", back.ptr());
++
++        m_dumpIndex++;
++        if (!--m_dumpLeft)
++          std::rename("pulse_dump.txt", "pulse_dump_done.txt");
++      }
+     }
+ 
+     if (m_passive) {
+@@ -983,14 +1093,19 @@ namespace dxvk {
+       }
+     }
+ 
++    NextFrame(true);
++  }
++
++
++  void D3D9Pulse::NextFrame(bool presented) {
+     if (unlikely(m_set.log)) {
+       if (!m_log && (m_log = std::fopen("pulse_log.csv", "w")))
+-        std::fprintf(m_log, "frame,ms,scene,cut,moved,turned,matched,unmatched,jumped,dlaa,gpu_us\n");
++        std::fprintf(m_log, "frame,ms,scene,cut,moved,turned,matched,unmatched,jumped,dlaa,gpu_us,shown,focus,dithered\n");
+       if (m_log)
+-        std::fprintf(m_log, "%u,%.3f,%d,%d,%.5g,%.5g,%u,%u,%u,%d,%u\n", m_frame,
++        std::fprintf(m_log, "%u,%.3f,%d,%d,%.5g,%.5g,%u,%u,%u,%d,%u,%d,%d,%u\n", m_frame,
+           std::chrono::duration<double, std::milli>(dxvk::high_resolution_clock::now().time_since_epoch()).count(),
+           int(m_sceneDone), int(m_prePass && m_cut), m_moved, m_turned, m_matched, m_unmatched, m_jumped,
+-          int(m_sentFrame == m_frame), m_link->GpuMicros());
++          int(m_sentFrame == m_frame), m_link->GpuMicros(), int(presented), int(m_focusFrame == m_frame), m_dithered);
+     } else if (unlikely(m_log != nullptr)) {
+       std::fclose(m_log);
+       m_log = nullptr;
+@@ -1022,7 +1137,8 @@ namespace dxvk {
+     // Neither jitter nor motion is of any use without DLSS, except to tests that turned it off
+     m_linkFormat.preset = uint32_t(m_set.preset);
+     m_linkFormat.linear = m_set.linear;
+-    m_dlaa = m_link->Update(m_linkFormat) && m_set.dlaa;
++    // In the middle of a frame the images must stay as they are
++    m_dlaa = (presented ? m_link->Update(m_linkFormat) : m_dlaa && m_link->Alive()) && m_set.dlaa;
+     m_motion = m_set.motion && (m_dlaa || !m_set.dlaa);
+ 
+     float x = m_set.fixedX, y = m_set.fixedY;   // pixels, y down
+@@ -1039,7 +1155,7 @@ namespace dxvk {
+     m_jitterY = m_screenH ? -2.0f * y / float(m_screenH) : 0.0f;
+ 
+     m_frame++;
+-    m_draw = 0u;
++    m_draw = 0u; m_dithered = 0u;
+   }
+ 
+ }
+diff --git a/src/d3d9/d3d9_pulse.h b/src/d3d9/d3d9_pulse.h
+index effdf927..755d2177 100644
+--- a/src/d3d9/d3d9_pulse.h
++++ b/src/d3d9/d3d9_pulse.h
+@@ -40,6 +40,7 @@ namespace dxvk {
+     int16_t world = -1, worldView = -1, wvp = -1, viewProj = -1, viewIT = -1, joints = -1, decalWvp = -1;
+     int16_t jointCount = 0;
+     int16_t skinBool = -1, instanceBool = -1;
++    int16_t farLimit = -1, scaleBias = -1, depthSampler = -1;   // all three: the end of depth of field
+     uint16_t floatEnd = 0u;     // one past the last float constant that is declared
+     std::string names;          // for the recorder only
+ 
+@@ -64,6 +65,9 @@ namespace dxvk {
+     int   jitter = 16;          // number of sub-pixel positions, 0 for none
+     float jitterSign = 1.0f;    // -1 tells DLSS the wrong way round (tests)
+     int   motion = 1;           // write motion vectors
++    int   focus  = 1;           // smooth the edges of depth of field
++    int   dither = 1;           // dither the alpha test where the game asks for alpha to coverage
++    int   marks  = 1;           // smooth the HDR mod's marks in alpha
+     int   view   = 0;           // show the motion vectors on screen
+     float viewScale = 0.05f;    // brightness per pixel of motion
+     int   cameraOnly = 0;       // ignore objects' own movement (tests)
+@@ -135,6 +139,10 @@ namespace dxvk {
+     /** Added to the texture detail level of the current draw. */
+     float LodBias() const { return m_lodBias; }
+ 
++    /** True if the current draw's alpha test stands in for alpha to coverage, which needs more than one sample. */
++    bool DitherAlpha() const { return m_ditherAlpha; }
++    uint8_t DitherOffset() const { return uint8_t(m_frame * 159u); }
++
+     /** Float constants to use in place of the application's, or null. */
+     const Vector4* VsConstants() const { return m_vsConstants; }
+ 
+@@ -160,7 +168,7 @@ namespace dxvk {
+     uint32_t    m_sentFrame = ~0u;      // newest frame that went through DLSS
+     float       m_lodBias = 0.0f;
+     Rc<DxvkShader> m_inputCs, m_outputCs;
+-    Com<IDirect3DTexture9> m_resultTex;
++    std::array<Com<IDirect3DTexture9>, 2> m_resultTex;
+ 
+     // Recorder
+     FILE*       m_rec = nullptr;
+@@ -176,6 +184,8 @@ namespace dxvk {
+     uint32_t    m_screenW = 0u, m_screenH = 0u, m_phase = 0u;
+     std::array<float, 4> m_adjust = { };
+     bool        m_prePass = false, m_cut = true, m_busy = false, m_sceneDone = false, m_bound1 = false, m_objectCleared = false;
++    bool        m_ditherAlpha = false;
++    uint32_t    m_ditherFrame = 0u, m_dithered = 0u;
+     double      m_moved = 0.0, m_turned = 0.0, m_frameTime = 0.0;   // seconds
+     std::array<double, 3> m_frameTimes = { };
+     dxvk::high_resolution_clock::time_point m_presentTime = { };
+@@ -193,11 +203,22 @@ namespace dxvk {
+ 
+     // Dumps for numeric checks
+     uint32_t    m_dumpLeft = 0u, m_dumpIndex = 0u;
++    uint32_t    m_dumpFrame = ~0u;
++
++    // Depth of field: how far out of focus, this frame and last, and the depth made from it
++    std::array<Com<IDirect3DTexture9>, 2> m_focusTex;
++    Com<IDirect3DTexture9> m_focusDepth;
++    Com<IDirect3DBaseTexture9> m_savedDepth;
++    int32_t  m_focusSampler = -1;
++    uint32_t m_focusFrame = ~0u;
++    Rc<DxvkShader> m_focusCs;
+ 
+     void ReadSettings();
+     void ReleaseTargets();
+     bool EnsureTargets(uint32_t width, uint32_t height);
+     bool BeginMotionDraw(const PulseDraw& draw, PulseShaderInfo* vs);
++    void SmoothFocus(const PulseShaderInfo* ps);
++    void NextFrame(bool presented);
+     void StartPrePass(const PulseShaderInfo* vs);
+     void SetTarget1(IDirect3DSurface9* pSurface);
+     void SetAdjust(const std::array<float, 4>& adjust);
+diff --git a/src/d3d9/d3d9_shader.cpp b/src/d3d9/d3d9_shader.cpp
+index 610b3cb6..99f76da8 100644
+--- a/src/d3d9/d3d9_shader.cpp
++++ b/src/d3d9/d3d9_shader.cpp
+@@ -31,9 +31,12 @@ namespace dxvk {
+       if (m_shaderStage == ir::ShaderStage::eVertex)
+         setupVsPushData();
+ 
+-      if (m_shaderStage == ir::ShaderStage::eVertex && m_options.adjustPosition)
++      if (m_shaderStage == ir::ShaderStage::eVertex && m_options.pulse)
+         adjustPosition();
+ 
++      if (m_shaderStage == ir::ShaderStage::ePixel && m_options.pulse)
++        setupPixelPosition();
++
+       setupStaticCbv();
+       setupDynamicCbv();
+ 
+@@ -113,6 +116,7 @@ namespace dxvk {
+ 
+     dxbc_spv::ir::SsaDef      m_sharedPushData = {};
+     dxbc_spv::ir::SsaDef      m_vsPushData = {};
++    dxbc_spv::ir::SsaDef      m_pixelPosition = {};
+ 
+     std::array<dxbc_spv::ir::SsaDef, DxvkLimits::MaxNumSpecConstants> m_specConstants = { };
+     small_vector<SpecFunction, 32u>                                   m_specFunctions;
+@@ -256,7 +260,7 @@ namespace dxvk {
+         .addStructMember(ir::ScalarType::eU16)      // Minimum point size
+         .addStructMember(ir::ScalarType::eU16);     // Maximum point size
+ 
+-      if (m_options.adjustPosition) {
++      if (m_options.pulse) {
+         // Skip the fixed-function data, then four values for the position
+         for (uint32_t i = 0u; i < 7u; i++)
+           type.addStructMember(ir::ScalarType::eF32);
+@@ -272,6 +276,44 @@ namespace dxvk {
+       m_builder.add(ir::Op::DebugMemberName(m_vsPushData, 3u, "pointSizeMax"));
+     }
+ 
++    void setupPixelPosition() {
++      using namespace dxbc_spv;
++
++      for (auto iter = m_builder.getDeclarations().first;
++                iter != m_builder.getDeclarations().second; iter++) {
++        if (iter->getOpCode() == ir::OpCode::eDclInputBuiltIn
++         && ir::BuiltIn(iter->getOperand(iter->getFirstLiteralOperandIndex())) == ir::BuiltIn::ePosition)
++          m_pixelPosition = iter->getDef();
++      }
++
++      if (!m_pixelPosition) {
++        m_pixelPosition = m_builder.add(ir::Op::DclInputBuiltIn(ir::BasicType(ir::ScalarType::eF32, 4u),
++          m_entryPoint, ir::BuiltIn::ePosition, ir::InterpolationModes()));
++      }
++    }
++
++    dxbc_spv::ir::SsaDef ditherAlphaRef(dxbc_spv::ir::SsaDef ref, dxbc_spv::ir::SsaDef alphaRef) {
++      using namespace dxbc_spv;
++
++      // Alpha as coverage: each pixel and frame has its own reference from 1 to 255, spread evenly over
++      // neighbours (R2 sequence). The value in push data changes with each frame.
++      auto dithered = alphaRef;
++
++      for (uint32_t i = 0u; i < 2u; i++) {
++        auto coord = m_builder.addBefore(ref, ir::Op::InputLoad(ir::ScalarType::eF32, m_pixelPosition, m_builder.makeConstant(i)));
++        coord = m_builder.addBefore(ref, ir::Op::ConvertFtoI(ir::ScalarType::eU32, coord));
++        coord = m_builder.addBefore(ref, ir::Op::IMul(ir::ScalarType::eU32, coord, m_builder.makeConstant(i ? 146u : 193u)));
++        dithered = m_builder.addBefore(ref, ir::Op::IAdd(ir::ScalarType::eU32, dithered, coord));
++      }
++
++      dithered = m_builder.addBefore(ref, ir::Op::IAnd(ir::ScalarType::eU32, dithered, m_builder.makeConstant(255u)));
++      dithered = m_builder.addBefore(ref, ir::Op::UMax(ir::ScalarType::eU32, dithered, m_builder.makeConstant(1u)));
++
++      auto enable = emitSpecConstantLoad(offsetof(D3D9SpecData, alphaTest),
++        3u, 1u, "alphaDither", ref, ir::ScalarType::eBool, ir::SsaDef());
++      return m_builder.addBefore(ref, ir::Op::Select(ir::ScalarType::eU32, enable, dithered, alphaRef));
++    }
++
+     void adjustPosition() {
+       using namespace dxbc_spv;
+ 
+@@ -817,6 +859,8 @@ namespace dxvk {
+             auto alphaRef = m_builder.addBefore(ref, ir::Op::PushDataLoad(
+               ir::ScalarType::eU8, m_sharedPushData, m_builder.makeConstant(1u)));
+             alphaRef = m_builder.addBefore(ref, ir::Op::ConvertItoI(ir::ScalarType::eU32, alphaRef));
++            if (m_pixelPosition)
++              alphaRef = ditherAlphaRef(ref, alphaRef);
+             resultOp.addOperand(alphaRef);
+           } break;
+         }
+diff --git a/src/d3d9/d3d9_shader.h b/src/d3d9/d3d9_shader.h
+index 89b634c6..2e0ac82a 100644
+--- a/src/d3d9/d3d9_shader.h
++++ b/src/d3d9/d3d9_shader.h
+@@ -35,8 +35,9 @@ namespace dxvk {
+      */
+     bool forceSamplerTypeSpecConstants;
+ 
+-    /** Move every vertex by an amount given in push data */
+-    bool adjustPosition = false;
++    /** Shader changes for D3D9Pulse, 0 for none, otherwise their version (part of the cache key):
++     *  vertices moved by an amount given in push data, and alpha tests against a dithered reference */
++    uint8_t pulse = 0u;
+   };
+ 
+   static_assert(sizeof(D3D9ShaderOptions) == 4u);
+diff --git a/src/d3d9/d3d9_state.h b/src/d3d9/d3d9_state.h
+index ea403b06..7c883fd1 100644
+--- a/src/d3d9/d3d9_state.h
++++ b/src/d3d9/d3d9_state.h
+@@ -176,8 +176,8 @@ namespace dxvk {
+     // - Bit 31: Unused
+     std::array<uint32_t, 8u> stageArgs = {};
+ 
+-    bool setAlphaCompareOp(VkCompareOp op) {
+-      return set(alphaTest, op, 0u, 4u);
++    bool setAlphaCompareOp(VkCompareOp op, bool dither) {
++      return set(alphaTest, uint32_t(op) | (dither ? 8u : 0u), 0u, 4u);
+     }
+ 
+     bool setAlphaPrecision(uint32_t precision) {
+diff --git a/src/d3d9/meson.build b/src/d3d9/meson.build
+index 792ddcea..bff346d6 100644
+--- a/src/d3d9/meson.build
++++ b/src/d3d9/meson.build
+@@ -8,6 +8,7 @@ d3d9_shaders = files([
+   'shaders/d3d9_convert_w11v11u10.comp',
+   'shaders/d3d9_convert_nv12.comp',
+   'shaders/d3d9_convert_yv12.comp',
++  'shaders/d3d9_pulse_focus.comp',
+   'shaders/d3d9_pulse_input.comp',
+   'shaders/d3d9_pulse_motion.comp',
+   'shaders/d3d9_pulse_output.comp',
+diff --git a/src/d3d9/shaders/d3d9_pulse_focus.comp b/src/d3d9/shaders/d3d9_pulse_focus.comp
+new file mode 100644
+index 00000000..da962f37
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_pulse_focus.comp
+@@ -0,0 +1,62 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++
++// The game's depth of field takes a pixel from the sharp or from the blurred picture by its depth.
++// Depth has one sample per pixel and moves with the jitter, which would cut steps back into edges
++// that DLSS has smoothed. This smooths "how far out of focus" over time in the same way, and turns
++// it back into a depth for the game's own shader.
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 0) uniform texture2D depthImage;     // distance from the camera
++layout(set = 0, binding = 1) uniform texture2D motionImage;    // pixels, to where a point was
++layout(set = 0, binding = 2) uniform texture2D lastImage;
++layout(set = 0, binding = 3, r32f) writeonly uniform image2D focusOut;
++layout(set = 0, binding = 4, r32f) writeonly uniform image2D depthOut;
++
++layout(push_constant) uniform info_t {
++  uvec2 size;
++  float scale, bias;    // the game's: how far out of focus = clamp(distance * scale + bias, 0, 1)
++  uint  reset;
++} info;
++
++float last(vec2 at) {
++  at -= 0.5;
++  ivec2 i = ivec2(floor(at));
++  vec2 f = at - vec2(i);
++  ivec2 end = ivec2(info.size) - 1;
++  float a = texelFetch(lastImage, clamp(i,               ivec2(0), end), 0).r;
++  float b = texelFetch(lastImage, clamp(i + ivec2(1, 0), ivec2(0), end), 0).r;
++  float c = texelFetch(lastImage, clamp(i + ivec2(0, 1), ivec2(0), end), 0).r;
++  float d = texelFetch(lastImage, clamp(i + ivec2(1, 1), ivec2(0), end), 0).r;
++  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
++}
++
++void main() {
++  ivec2 p = ivec2(gl_GlobalInvocationID.xy), end = ivec2(info.size) - 1;
++  if (any(greaterThan(p, end)))
++    return;
++
++  float here = 0.0, low = 1.0, high = 0.0, soft = 0.0, nearest = 1e30;
++  ivec2 front = p;
++
++  for (int y = -1; y <= 1; y++) {
++    for (int x = -1; x <= 1; x++) {
++      ivec2 q = clamp(p + ivec2(x, y), ivec2(0), end);
++      float depth = texelFetch(depthImage, q, 0).r;
++      float focus = clamp(depth * info.scale + info.bias, 0.0, 1.0);
++      if (x == 0 && y == 0) here = focus;
++      if (depth < nearest) { nearest = depth; front = q; }
++      low = min(low, focus);
++      high = max(high, focus);
++      soft += focus * float((2 - abs(x)) * (2 - abs(y))) / 16.0;
++    }
++  }
++
++  // An edge moves with what is in front
++  vec2 from = vec2(p) + 0.5 + texelFetch(motionImage, front, 0).rg;
++  bool known = info.reset == 0u && all(greaterThanEqual(from, vec2(0.0))) && all(lessThanEqual(from, vec2(info.size)));
++  float focus = known ? mix(clamp(last(from), low, high), here, 0.1) : soft;
++
++  imageStore(focusOut, p, vec4(focus));
++  imageStore(depthOut, p, vec4((focus - info.bias) / info.scale));
++}
+diff --git a/src/d3d9/shaders/d3d9_pulse_output.comp b/src/d3d9/shaders/d3d9_pulse_output.comp
+index bcabfc30..865c288f 100644
+--- a/src/d3d9/shaders/d3d9_pulse_output.comp
++++ b/src/d3d9/shaders/d3d9_pulse_output.comp
+@@ -3,18 +3,68 @@
+ #extension GL_EXT_shader_image_load_formatted : require
+ 
+ // Turns the picture from DLSS back into what the game expects in its scene.
++//
++// Alpha comes from the scene as drawn. The HDR mod marks sky (below 0) and sparkling crystal (above 1)
++// there and brightens them later. The marks have one sample per pixel and move with the jitter, so their
++// edges would flicker: next to a mark, alpha is smoothed over time too.
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+ 
+ layout(set = 0, binding = 0) uniform texture2D resultImage;
+ layout(set = 0, binding = 1) uniform texture2D sceneImage;
+-layout(set = 0, binding = 2) writeonly uniform image2D sceneOut;
++layout(set = 0, binding = 2) uniform texture2D depthImage;
++layout(set = 0, binding = 3) uniform texture2D motionImage;   // pixels, to where a point was
++layout(set = 0, binding = 4) uniform texture2D lastImage;     // what this wrote for the last frame
++layout(set = 0, binding = 5) writeonly uniform image2D sceneOut;
+ 
+ layout(push_constant) uniform info_t {
+   uvec2 size;
+   uint  linear;
+   float scale;
++  uint  marks;    // 0 leave alpha alone, 1 smooth the marks, 2 the same without a last frame
+ } info;
+ 
++float last(vec2 at) {
++  at -= 0.5;
++  ivec2 i = ivec2(floor(at));
++  vec2 f = at - vec2(i);
++  ivec2 end = ivec2(info.size) - 1;
++  float a = texelFetch(lastImage, clamp(i,               ivec2(0), end), 0).a;
++  float b = texelFetch(lastImage, clamp(i + ivec2(1, 0), ivec2(0), end), 0).a;
++  float c = texelFetch(lastImage, clamp(i + ivec2(0, 1), ivec2(0), end), 0).a;
++  float d = texelFetch(lastImage, clamp(i + ivec2(1, 1), ivec2(0), end), 0).a;
++  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
++}
++
++float alpha(ivec2 p) {
++  float here = texelFetch(sceneImage, p, 0).a;
++
++  if (info.marks == 0u)
++    return here;
++
++  ivec2 end = ivec2(info.size) - 1, front = p;
++  float low = here, high = here, soft = 0.0, nearest = 1e30;
++
++  for (int y = -1; y <= 1; y++) {
++    for (int x = -1; x <= 1; x++) {
++      ivec2 q = clamp(p + ivec2(x, y), ivec2(0), end);
++      float a = texelFetch(sceneImage, q, 0).a;
++      float depth = texelFetch(depthImage, q, 0).r;
++      if (depth < nearest) { nearest = depth; front = q; }
++      low = min(low, a);
++      high = max(high, a);
++      soft += a * float((2 - abs(x)) * (2 - abs(y))) / 16.0;
++    }
++  }
++
++  if (low >= 0.0 && high <= 1.0)
++    return here;
++
++  // An edge moves with what is in front
++  vec2 from = vec2(p) + 0.5 + texelFetch(motionImage, front, 0).rg;
++  bool known = info.marks == 1u && all(greaterThanEqual(from, vec2(0.0))) && all(lessThanEqual(from, vec2(info.size)));
++  return known ? mix(clamp(last(from), low, high), here, 0.1) : soft;
++}
++
+ void main() {
+   ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+   if (any(greaterThanEqual(p, ivec2(info.size))))
+@@ -27,5 +77,5 @@ void main() {
+ 
+   color *= info.scale;
+ 
+-  imageStore(sceneOut, p, vec4(color, texelFetch(sceneImage, p, 0).a));
++  imageStore(sceneOut, p, vec4(color, alpha(p)));
+ }
+-- 
+2.56.1
+

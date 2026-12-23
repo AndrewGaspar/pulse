@@ -1,0 +1,61 @@
+From e418d500e8d4c24603adc3487b7f3524706783d6 Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:13:33 -0700
+Subject: [PATCH] Run 16x as 8x
+
+The game asks for 8 samples when it is told 16, at least on NVIDIA cards
+under Proton, where the driver has no more. Quiver no longer offers 16;
+files that still say so keep working.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pulse/settings.cpp        | 2 ++
+ tests/pulse/settings_test.cpp | 5 +++--
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/pulse/settings.cpp b/src/pulse/settings.cpp
+index a491fc1..9500240 100644
+--- a/src/pulse/settings.cpp
++++ b/src/pulse/settings.cpp
+@@ -125,6 +125,8 @@ bool ReadAntiAliasing(Settings& out, std::string_view text) {
+         return true;
+     }
+     if (!ReadOneOf(out.antiAliasing, text, {2u, 4u, 8u, 16u})) return false;
++    // Once offered. The game makes 8 of it on the cards that Pulse was tested with
++    out.antiAliasing = (std::min)(out.antiAliasing, 8u);
+     out.dlaa = false;
+     return true;
+ }
+diff --git a/tests/pulse/settings_test.cpp b/tests/pulse/settings_test.cpp
+index e62e334..90f39f6 100644
+--- a/tests/pulse/settings_test.cpp
++++ b/tests/pulse/settings_test.cpp
+@@ -104,7 +104,7 @@ constexpr char kFile[] =
+     "HudStars=1\r\nHudAccents=0.5\r\nMidTones=1.2\r\nCompare=Split\r\nCompareWhite=200\r\n"
+     "[Screen]\r\nWindowMode=Windowed\r\nWindowSize=2560x1440\r\nMonitor=2\r\n"
+     "RenderSize=automatic\r\nFrameRateLimit=Off\r\nVSync=Nonsense\r\n"
+-    "[Quality]\nAntiAliasing=8\nShadowDetail=1000\nTextureFiltering=0\n"
++    "[Quality]\nAntiAliasing=16\nShadowDetail=1000\nTextureFiltering=0\n"
+     "[HUD]\nCentred=Off\nMinimapSize=0\nMinimapRight=-120\nSomethingNew=1\n"
+     "[Controls]\nVibration=50\nSwapConfirm=yes\n"
+     "[Menu]\nInGame=On\n"
+@@ -128,7 +128,7 @@ void ReadsTheFile() {
+     CHECK(s.renderSize.width == 0u);
+     CHECK(s.frameRateLimit == 0u);
+     CHECK(s.vsync == pulse::VSync::Off);
+-    CHECK(s.antiAliasing == 8u && !s.dlaa);
++    CHECK(s.antiAliasing == 8u && !s.dlaa); // 16 in the file
+     CHECK(s.shadowDetail == 4096u);
+     CHECK(s.textureFiltering == 0u);
+     CHECK(!s.centredHud);
+@@ -173,6 +173,7 @@ void SetsOneValue() {
+     CHECK(pulse::Set("Screen.WindowSize", "12x12") == Outcome::Invalid);
+     CHECK(pulse::Set("Quality.AntiAliasing", "dlaa") == Outcome::NextStart);
+     CHECK(pulse::Set("Quality.AntiAliasing", "3") == Outcome::Invalid);
++    CHECK(pulse::Set("Quality.AntiAliasing", "16") == Outcome::NextStart);
+     CHECK(!pulse::Current().dlaa);
+     CHECK(pulse::Set("Nothing.Here", "1") == Outcome::Unknown);
+ }
+-- 
+2.56.1
+

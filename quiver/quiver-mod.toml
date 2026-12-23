@@ -1,8 +1,8 @@
 id = "pulse"
 name = "Pulse"
-version = "0.3.1"
+version = "0.4.0"
 kind = "mod"
-description = "HDR output and a HUD and menus kept in the centred 16:9 area, on top of NovaFix's ultrawide and high frame rate fixes. All settings are in Quiver, and the launcher's window is skipped."
+description = "HDR output, DLAA on NVIDIA RTX cards, and a HUD and menus kept in the centred 16:9 area, on top of NovaFix's ultrawide and high frame rate fixes. All settings are in Quiver, and the launcher's window is skipped."
 source = "https://github.com/AndrewGaspar/pulse"
 save_compatible = true
 games = ["steam:292120"]

@@ -1,0 +1,121 @@
+diff --git a/README.md b/README.md
+index b27c62e..ed5507e 100644
+--- a/README.md
++++ b/README.md
+@@ -138,6 +138,8 @@ Set `HdrPeak` to what your display can show in a small area. `HdrPaperWhite` and
+ 
+ With a `pulse.ini` next to the DLL, that file has the only say. `NovaFix.ini` is neither read nor written, and the menu offers only the HDR brightness levels, or nothing with `InGame=Off`. The game reads the file again while it runs. The table in `src/pulse/settings.cpp` lists the keys and which of them change at once
+ 
++`AntiAliasing=DLAA` loads `dxvk.dll` from the DLL's folder, which must be Pulse's build of DXVK with its `dxvk.conf`. Without that file, and with any other value, the system's Direct3D 9 is used. With DLAA the game itself is set to 4x MSAA, which it keeps where DLSS can't start
++
+ `tests/pulse/run.sh` checks this part on Linux with Wine
+ 
+ 
+diff --git a/src/d3d9/backend.cpp b/src/d3d9/backend.cpp
+index acbbf70..1633161 100644
+--- a/src/d3d9/backend.cpp
++++ b/src/d3d9/backend.cpp
+@@ -5,6 +5,7 @@
+ #include "compat/compatibility.h"
+ #include "d3d9/reshade_chain.h"
+ #include "settings/performance_settings.h"
++#include "settings/pulse_source.h"
+ 
+ #include <string>
+ #include <string_view>
+@@ -92,6 +93,11 @@ std::vector<Candidate> BuildCandidates() {
+     case settings::D3D9Backend::System:
+         return {{path::SystemFile(L"d3d9.dll"), Kind::System}};
+     case settings::D3D9Backend::LocalDXVK:
++        // Pulse asks for its own DXVK and nothing in front of it
++        if (settings::pulse_source::Active()) {
++            return {{BesideProxy(L"dxvk.dll"), Kind::DXVK},
++                    {path::SystemFile(L"d3d9.dll"), Kind::System}};
++        }
+         return {
+             {BesideProxy(L"ReShade\\d3d9.dll"), Kind::ReShade, true},
+             {BesideProxy(L"dxvk.dll"), Kind::DXVK},
+diff --git a/src/pulse/settings.cpp b/src/pulse/settings.cpp
+index 81c3588..4aca073 100644
+--- a/src/pulse/settings.cpp
++++ b/src/pulse/settings.cpp
+@@ -118,6 +118,17 @@ bool Read(Size& out, std::string_view text, const char* zero = nullptr) {
+     return true;
+ }
+ 
++bool ReadAntiAliasing(Settings& out, std::string_view text) {
++    if (Same(text, "DLAA")) {
++        out.dlaa = true;
++        out.antiAliasing = Settings{}.antiAliasing;
++        return true;
++    }
++    if (!ReadOneOf(out.antiAliasing, text, {2u, 4u, 8u, 16u})) return false;
++    out.dlaa = false;
++    return true;
++}
++
+ struct Key {
+     const char* id;
+     bool live;
+@@ -164,7 +175,7 @@ const Key kKeys[]{
+               Read(s.vsync, t, {"GameDefault", "Off", "On"})),
+ 
+     PULSE_KEY("Quality.AntiAliasing", kNextStart,
+-              ReadOneOf(s.antiAliasing, t, {2u, 4u, 8u, 16u})),
++              ReadAntiAliasing(s, t)),
+     PULSE_KEY("Quality.ShadowDetail", kNextStart,
+               ReadOneOf(s.shadowDetail, t, {512u, 1024u, 2048u, 4096u, 8192u})),
+     PULSE_KEY("Quality.TextureFiltering", kLive,
+diff --git a/src/pulse/settings.h b/src/pulse/settings.h
+index b5238d6..c86d587 100644
+--- a/src/pulse/settings.h
++++ b/src/pulse/settings.h
+@@ -60,7 +60,8 @@ struct Settings {
+     unsigned frameRateLimit{0};  // 0 = none
+     VSync vsync{VSync::Off};
+ 
+-    unsigned antiAliasing{4};
++    unsigned antiAliasing{4};    // MSAA samples. With DLAA, what it falls back to
++    bool dlaa{false};
+     unsigned shadowDetail{4096};
+     unsigned textureFiltering{16};
+ 
+diff --git a/src/settings/pulse_source.cpp b/src/settings/pulse_source.cpp
+index 04efbe9..591d427 100644
+--- a/src/settings/pulse_source.cpp
++++ b/src/settings/pulse_source.cpp
+@@ -72,8 +72,9 @@ void Copy(PerformanceSettings& to, const pulse::Settings& from) {
+     to.startupSound = false;
+     to.menuSounds = false;
+     to.loadedModulesNotificationMode = LoadedModulesNotificationMode::Never;
+-    // Under Proton the system's Direct3D 9 is DXVK
+-    to.d3d9Backend = D3D9Backend::System;
++    // Under Proton the system's Direct3D 9 is DXVK. DLAA needs our build of it,
++    // dxvk.dll; without that file the system's is used
++    to.d3d9Backend = from.dlaa ? D3D9Backend::LocalDXVK : D3D9Backend::System;
+ }
+ 
+ void Copy(InputSettings& to, const pulse::Settings& from) {
+diff --git a/tests/pulse/settings_test.cpp b/tests/pulse/settings_test.cpp
+index 62867a3..e62e334 100644
+--- a/tests/pulse/settings_test.cpp
++++ b/tests/pulse/settings_test.cpp
+@@ -128,7 +128,7 @@ void ReadsTheFile() {
+     CHECK(s.renderSize.width == 0u);
+     CHECK(s.frameRateLimit == 0u);
+     CHECK(s.vsync == pulse::VSync::Off);
+-    CHECK(s.antiAliasing == 8u);
++    CHECK(s.antiAliasing == 8u && !s.dlaa);
+     CHECK(s.shadowDetail == 4096u);
+     CHECK(s.textureFiltering == 0u);
+     CHECK(!s.centredHud);
+@@ -171,6 +171,9 @@ void SetsOneValue() {
+     CHECK(pulse::Set("HDR.Enabled", "Off") == Outcome::NextStart);
+     CHECK(pulse::Current().hdr);
+     CHECK(pulse::Set("Screen.WindowSize", "12x12") == Outcome::Invalid);
++    CHECK(pulse::Set("Quality.AntiAliasing", "dlaa") == Outcome::NextStart);
++    CHECK(pulse::Set("Quality.AntiAliasing", "3") == Outcome::Invalid);
++    CHECK(!pulse::Current().dlaa);
+     CHECK(pulse::Set("Nothing.Here", "1") == Outcome::Unknown);
+ }
+ 

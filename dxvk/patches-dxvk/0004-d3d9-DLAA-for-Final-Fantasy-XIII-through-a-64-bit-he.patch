@@ -1,0 +1,1548 @@
+From 6840aca34b53c1e83a132148dc03c82051210e48 Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:34:53 -0700
+Subject: [PATCH 4/4] [d3d9] DLAA for Final Fantasy XIII through a 64-bit
+ helper process
+
+At the copy of the finished 3D scene, before bloom and HUD, the picture,
+depth and motion vectors go to pulse-dlss.exe, and what DLSS makes of them
+comes back in the place of the scene.
+- The GPU waits, not the game. A thread ends the wait when the helper is
+  gone or hangs, the frame then shows the scene as drawn, and the helper is
+  started again
+- When DLSS cannot be used at the start, the game keeps its multisampling
+- HDR scenes (FP16) go through as displayed, divided by 4: in linear light
+  DLSS makes small lamps darker
+- d3d9.pulsePreset, d3d9.pulseMipBias (scene textures only)
+- Control files for tests are read only with d3d9.pulseTest = True
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_device.cpp                |   9 +-
+ src/d3d9/d3d9_device.h                  |   1 +
+ src/d3d9/d3d9_options.cpp               |   3 +
+ src/d3d9/d3d9_options.h                 |   9 +
+ src/d3d9/d3d9_pulse.cpp                 | 404 ++++++++++++++++++------
+ src/d3d9/d3d9_pulse.h                   |  46 ++-
+ src/d3d9/d3d9_pulse_link.cpp            | 388 +++++++++++++++++++++++
+ src/d3d9/d3d9_pulse_link.h              | 113 +++++++
+ src/d3d9/d3d9_pulse_proto.h             |  68 ++++
+ src/d3d9/meson.build                    |   3 +
+ src/d3d9/shaders/d3d9_pulse_input.comp  |  38 +++
+ src/d3d9/shaders/d3d9_pulse_output.comp |  31 ++
+ 12 files changed, 1017 insertions(+), 96 deletions(-)
+ create mode 100644 src/d3d9/d3d9_pulse_link.cpp
+ create mode 100644 src/d3d9/d3d9_pulse_link.h
+ create mode 100644 src/d3d9/d3d9_pulse_proto.h
+ create mode 100644 src/d3d9/shaders/d3d9_pulse_input.comp
+ create mode 100644 src/d3d9/shaders/d3d9_pulse_output.comp
+
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index f36df601..2f02cf47 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -4379,7 +4379,7 @@ namespace dxvk {
+     InitReturnPtr(ppSurface);
+ 
+     // The picture is smoothed over time instead
+-    if (unlikely(m_pulse != nullptr)) {
++    if (unlikely(m_pulse != nullptr) && m_pulse->OnCreateTarget(Width, Height, Format, MultiSample)) {
+       MultiSample = D3DMULTISAMPLE_NONE;
+       MultisampleQuality = 0;
+     }
+@@ -4403,7 +4403,7 @@ namespace dxvk {
+     desc.MultiSample        = MultiSample;
+     desc.MultisampleQuality = MultisampleQuality;
+     desc.IsBackBuffer       = FALSE;
+-    desc.IsAttachmentOnly   = TRUE;
++    desc.IsAttachmentOnly   = m_pulse == nullptr || MultiSample != D3DMULTISAMPLE_NONE;
+     desc.IsLockable         = Lockable;
+ 
+     HRESULT hr = D3D9CommonTexture::NormalizeTextureProperties(this, D3DRTYPE_SURFACE, &desc);
+@@ -4519,8 +4519,7 @@ namespace dxvk {
+           DWORD               Usage) {
+     InitReturnPtr(ppSurface);
+ 
+-    // The picture is smoothed over time instead
+-    if (unlikely(m_pulse != nullptr)) {
++    if (unlikely(m_pulse != nullptr) && m_pulse->OnCreateTarget(Width, Height, D3DFMT_UNKNOWN, MultiSample)) {
+       MultiSample = D3DMULTISAMPLE_NONE;
+       MultisampleQuality = 0;
+     }
+@@ -7252,6 +7251,7 @@ namespace dxvk {
+       cIsMultiMip = tex && (tex->Desc()->MipLevels > 1u),
+       cIsDepth    = bool(m_textureSlotTracking.depth & (1u << Sampler)),
+       cView       = std::move(imageView),
++      cPulseBias  = m_pulse != nullptr ? m_pulse->LodBias() : 0.0f,
+       cBindId     = m_samplerBindCount
+     ] (DxvkContext* ctx) {
+       DxvkSamplerKey key = { };
+@@ -7291,6 +7291,7 @@ namespace dxvk {
+ 
+         float lodBias = cState.mipLodBias;
+         lodBias += m_d3d9Options.samplerLodBias;
++        lodBias += cPulseBias;
+ 
+         if (m_d3d9Options.clampNegativeLodBias)
+           lodBias = std::max(lodBias, 0.0f);
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index 4fbaa208..a3db3307 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -228,6 +228,7 @@ namespace dxvk {
+     friend class D3D9ConstantBuffer;
+     friend class D3D9SharedSync;
+     friend class D3D9Pulse;
++    friend class PulseLink;
+     friend class D3D9UserDefinedAnnotation;
+     friend class DxvkLegacyD3DDeviceBridge;
+     friend D3D9VkInteropDevice;
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+index 2b510b87..e6c9df88 100644
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -59,6 +59,9 @@ namespace dxvk {
+     this->memoryTrackTest               = config.getOption<bool>        ("d3d9.memoryTrackTest",               false);
+     this->forceSamplerTypeSpecConstants = config.getOption<bool>        ("d3d9.forceSamplerTypeSpecConstants", false);
+     this->pulse                         = config.getOption<bool>        ("d3d9.pulse",                         false);
++    this->pulsePreset                   = config.getOption<std::string> ("d3d9.pulsePreset",                   "K");
++    this->pulseMipBias                  = config.getOption<float>       ("d3d9.pulseMipBias",                  -0.5f);
++    this->pulseTest                     = config.getOption<bool>        ("d3d9.pulseTest",                     false);
+     this->forceSampleRateShading        = config.getOption<bool>        ("d3d9.forceSampleRateShading",        false);
+     this->forceAspectRatio              = config.getOption<std::string> ("d3d9.forceAspectRatio",              "");
+     this->forceRefreshRate              = config.getOption<int32_t>     ("d3d9.forceRefreshRate",              0u);
+diff --git a/src/d3d9/d3d9_options.h b/src/d3d9/d3d9_options.h
+index 49b1b28f..76171979 100644
+--- a/src/d3d9/d3d9_options.h
++++ b/src/d3d9/d3d9_options.h
+@@ -178,6 +178,15 @@ namespace dxvk {
+ 
+     /// Track the 3D scene of one game (see d3d9_pulse.h). Off unless asked for.
+     bool pulse;
++
++    /// DLSS model: K, L or M
++    std::string pulsePreset;
++
++    /// Added to the texture detail level of the 3D scene while DLSS smooths it
++    float pulseMipBias;
++
++    /// Read pulse.cfg and other control files; for tests only
++    bool pulseTest;
+   };
+ 
+ }
+diff --git a/src/d3d9/d3d9_pulse.cpp b/src/d3d9/d3d9_pulse.cpp
+index bc1397fb..0ca6016e 100644
+--- a/src/d3d9/d3d9_pulse.cpp
++++ b/src/d3d9/d3d9_pulse.cpp
+@@ -10,7 +10,9 @@
+ #include "../dxvk/dxvk_shader_spirv.h"
+ 
+ #include <algorithm>
++#include <d3d9_pulse_input.h>
+ #include <d3d9_pulse_motion.h>
++#include <d3d9_pulse_output.h>
+ 
+ #include <cmath>
+ #include <cstring>
+@@ -27,6 +29,11 @@ namespace dxvk {
+   }
+ 
+ 
++  static D3D9CommonTexture* CommonTexture(IDirect3DTexture9* tex) {
++    return tex ? static_cast<D3D9Texture2D*>(tex)->GetCommonTexture() : nullptr;
++  }
++
++
+   using Mat = std::array<double, 16>;   // rows; points are row vectors
+ 
+   static Mat Load(const Vector4* p) {
+@@ -76,14 +83,44 @@ namespace dxvk {
+ 
+ 
+   D3D9Pulse::D3D9Pulse(D3D9DeviceEx* pDevice)
+-  : m_device(pDevice) {
+-    Logger::info("Pulse: scene tracking is on");
++  : m_device(pDevice), m_link(std::make_unique<PulseLink>(pDevice)) {
++    ReadSettings();
+   }
+ 
+ 
+   D3D9Pulse::~D3D9Pulse() {
+     if (m_rec)
+       std::fclose(m_rec);
++    if (m_log)
++      std::fclose(m_log);
++  }
++
++
++  bool D3D9Pulse::OnCreateTarget(UINT width, UINT height, D3DFORMAT format, D3DMULTISAMPLE_TYPE multiSample) {
++    if (m_busy || m_passive || multiSample == D3DMULTISAMPLE_NONE)
++      return false;
++
++    // The kind of anti-aliasing is settled here, once: multisampled targets cannot be made later
++    if (!m_decided) {
++      m_decided = true;
++
++      if (!m_link->WaitReady(20000u)) {
++        Logger::warn("Pulse: DLSS cannot be used, keeping the game's own anti-aliasing");
++        m_passive = true;
++        m_link->Shutdown();
++        return false;
++      }
++
++      Logger::info(str::format("Pulse: anti-aliasing by DLSS, preset ", char('A' + m_set.preset - 1)));
++    }
++
++    // Lets the helper get ready before the first scene
++    if (format != D3DFMT_UNKNOWN) {
++      m_linkFormat.width = width;
++      m_linkFormat.height = height;
++    }
++
++    return true;
+   }
+ 
+ 
+@@ -256,13 +293,21 @@ namespace dxvk {
+ 
+ 
+   void D3D9Pulse::ReadSettings() {
+-    PulseSettings s;
++    const auto& options = m_device->m_d3d9Options;
+ 
+-    if (FILE* f = std::fopen("pulse.cfg", "r")) {
++    PulseSettings s;
++    s.mipBias = options.pulseMipBias;
++    s.preset = options.pulsePreset.empty() ? 11 : std::clamp((options.pulsePreset[0] & 0x5f) - 'A' + 1, 1, 26);
++
++    if (FILE* f = options.pulseTest ? std::fopen("pulse.cfg", "r") : nullptr) {
+       char name[32]; float a = 0.0f;
+       while (std::fscanf(f, "%31s %f", name, &a) == 2) {
+         std::string n = name;
++        if (n == "dlaa")       s.dlaa = int(a);
++        if (n == "preset")     s.preset = int(a);
++        if (n == "mipbias")    s.mipBias = a;
+         if (n == "jitter")     s.jitter = int(a);
++        if (n == "jittersign") s.jitterSign = a;
+         if (n == "motion")     s.motion = int(a);
+         if (n == "view")       s.view = int(a);
+         if (n == "scale")      s.viewScale = a;
+@@ -271,6 +316,11 @@ namespace dxvk {
+         if (n == "fixedy")     s.fixedY = a;
+         if (n == "log")        s.log = int(a);
+         if (n == "cutdump")    s.cutDump = int(a);
++        if (n == "back")       s.back = int(a);
++        if (n == "coloronly")  s.colorOnly = int(a);
++        if (n == "linear")     s.linear = int(a);
++        if (n == "hdrscale")   s.hdrScale = a;
++        if (n == "bypass")     s.bypass = int(a);
+       }
+       std::fclose(f);
+     }
+@@ -312,47 +362,104 @@ namespace dxvk {
+       m_objectTex->GetLevelDesc(0, &desc);
+       if (desc.Width == width && desc.Height == height)
+         return true;
+-      OnReset();
++      ReleaseTargets();
+     }
+ 
++    // Without the helper only tests want to have motion
++    bool test = m_device->m_d3d9Options.pulseTest;
++
+     if (FAILED(m_device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &m_objectTex, nullptr))
+-     || FAILED(CreateStorageTexture(width, height, D3DFMT_G16R16F, &m_motionTex))
+-     || FAILED(CreateStorageTexture(width, height, D3DFMT_A8B8G8R8, &m_viewTex))) {
++     || (test && FAILED(CreateStorageTexture(width, height, D3DFMT_G16R16F, &m_motionTex)))
++     || (test && FAILED(CreateStorageTexture(width, height, D3DFMT_A8B8G8R8, &m_viewTex)))) {
+       Logger::err("Pulse: could not create the motion textures");
+-      OnReset();
++      ReleaseTargets();
+       m_set.motion = 0;
+       return false;
+     }
+ 
+     m_objectTex->GetSurfaceLevel(0, &m_objectRt);
+-    m_viewTex->GetSurfaceLevel(0, &m_viewRt);
+ 
+-    if (m_motionCs == nullptr) {
+-      std::array<DxvkBindingInfo, 4> bindings;
+-      for (uint32_t i = 0; i < bindings.size(); i++) {
+-        bindings[i].set = 0u;
+-        bindings[i].binding = i;
+-        bindings[i].resourceIndex = 64u + i;
+-        bindings[i].viewType = VK_IMAGE_VIEW_TYPE_2D;
+-        bindings[i].descriptorType = i < 2u ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+-        bindings[i].access = i < 2u ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_SHADER_WRITE_BIT;
+-      }
+-
+-      DxvkSpirvShaderCreateInfo info;
+-      info.bindingCount = bindings.size();
+-      info.bindings = bindings.data();
+-      info.localPushData = DxvkPushDataBlock(VK_SHADER_STAGE_COMPUTE_BIT, 0u, 96u, 4u, 0u);
+-      info.debugName = "Pulse motion";
+-      m_motionCs = new DxvkSpirvShader(info, d3d9_pulse_motion);
+-    }
++    if (m_viewTex != nullptr)
++      m_viewTex->GetSurfaceLevel(0, &m_viewRt);
+ 
+     return true;
+   }
+ 
+ 
+-  void D3D9Pulse::OnReset() {
++  Rc<DxvkShader> D3D9Pulse::CreateShader(const char* name, SpirvCodeBuffer code, uint32_t inputs, uint32_t outputs, uint32_t pushSize) {
++    std::array<DxvkBindingInfo, 8> bindings;
++
++    for (uint32_t i = 0; i < inputs + outputs; i++) {
++      bindings[i].set = 0u;
++      bindings[i].binding = i;
++      bindings[i].resourceIndex = 64u + i;
++      bindings[i].viewType = VK_IMAGE_VIEW_TYPE_2D;
++      bindings[i].descriptorType = i < inputs ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++      bindings[i].access = i < inputs ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_SHADER_WRITE_BIT;
++    }
++
++    DxvkSpirvShaderCreateInfo info;
++    info.bindingCount = inputs + outputs;
++    info.bindings = bindings.data();
++    info.localPushData = DxvkPushDataBlock(VK_SHADER_STAGE_COMPUTE_BIT, 0u, pushSize, 4u, 0u);
++    info.debugName = name;
++    return new DxvkSpirvShader(info, std::move(code));
++  }
++
++
++  void D3D9Pulse::Dispatch(const Rc<DxvkShader>& shader, uint32_t inputs, std::vector<D3D9CommonTexture*> textures,
++      const void* args, uint32_t argSize, uint32_t width, uint32_t height) {
++    std::array<Rc<DxvkImageView>, 8> views;
++
++    for (uint32_t i = 0; i < textures.size(); i++) {
++      if (!textures[i])
++        continue;
++
++      const auto& image = textures[i]->GetImage();
++      DxvkImageViewKey key = { };
++      key.viewType = VK_IMAGE_VIEW_TYPE_2D;
++      key.format = image->info().format;
++      key.usage = i < inputs ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_STORAGE_BIT;
++      key.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
++      key.mipIndex = 0u; key.mipCount = 1u; key.layerIndex = 0u; key.layerCount = 1u;
++      views[i] = image->createView(key);
++    }
++
++    std::array<uint32_t, 24> data = { };
++    std::memcpy(data.data(), args, argSize);
++
++    m_device->EmitCs([
++      cShader = shader, cViews = std::move(views), cCount = uint32_t(textures.size()),
++      cData = data, cSize = argSize, cX = (width + 7u) / 8u, cY = (height + 7u) / 8u
++    ] (DxvkContext* ctx) mutable {
++      constexpr auto stage = VK_SHADER_STAGE_COMPUTE_BIT;
++      ctx->bindShader<stage>(std::move(cShader));
++      for (uint32_t i = 0; i < cCount; i++)
++        ctx->bindResourceImageView(stage, 64u + i, std::move(cViews[i]));
++      ctx->pushData(stage, 0u, cSize, cData.data());
++      ctx->dispatch(cX, cY, 1u);
++      for (uint32_t i = 0; i < cCount; i++)
++        ctx->bindResourceImageView(stage, 64u + i, nullptr);
++    });
++
++    // The dispatch used the same memory as the graphics shaders' push data
++    m_device->m_dirty.set(D3D9DeviceDirtyFlag::PushDataShared, D3D9DeviceDirtyFlag::PushDataVs,
++      D3D9DeviceDirtyFlag::PushDataFfvs, D3D9DeviceDirtyFlag::PushDataFfps);
++    m_adjust = { -1.0f, 0.0f, 0.0f, 0.0f };
++  }
++
++
++  void D3D9Pulse::ReleaseTargets() {
+     m_objectRt = nullptr; m_viewRt = nullptr;
+     m_objectTex = nullptr; m_motionTex = nullptr; m_viewTex = nullptr;
++    m_resultTex = nullptr;
++  }
++
++
++  void D3D9Pulse::OnReset() {
++    ReleaseTargets();
++    m_link->Release();
++    m_dlaa = false;
+     m_depth = nullptr; m_scene = nullptr;
+     m_now = PulseHistory(); m_last = PulseHistory();
+     m_bound1 = false;
+@@ -424,7 +531,8 @@ namespace dxvk {
+     auto& state = m_device->m_state;
+     auto ps = Find(state.pixelShader.ptr());
+ 
+-    if (!ps || !m_now.valid)
++    // The constants of both frames have to fit
++    if (!ps || !m_now.valid || vs->floatEnd > 256u)
+       return false;
+ 
+     m_busy = true;
+@@ -437,7 +545,7 @@ namespace dxvk {
+       state.vertexShader->GetFunction(code.data(), &size);
+       code = PulseAddPreviousPosition(code.data(), code.size(), vs->floatEnd);
+       Com<IDirect3DVertexShader9> shader;
+-      if (!code.empty() && vs->floatEnd <= 256u && SUCCEEDED(m_device->CreateVertexShader(code.data(), &shader)))
++      if (!code.empty() && SUCCEEDED(m_device->CreateVertexShader(code.data(), &shader)))
+         vs->motionVs = static_cast<D3D9VertexShader*>(shader.ptr());
+       else
+         Logger::warn(str::format("Pulse: no motion for vertex shader ", std::hex, vs->hash));
+@@ -532,7 +640,22 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D9Pulse::SetSceneDraw(bool scene) {
++    SetAdjust(scene ? std::array<float, 4> { m_jitterX, m_jitterY, 0.0f, 0.0f } : std::array<float, 4> { });
++
++    float bias = scene && m_dlaa ? m_set.mipBias : 0.0f;
++
++    if (m_lodBias != bias) {
++      m_lodBias = bias;
++      m_device->m_textureSlotTracking.samplerStateDirty = ~0u;
++    }
++  }
++
++
+   void D3D9Pulse::BeginDraw(const PulseDraw& draw) {
++    if (m_passive)
++      return;
++
+     if (unlikely(m_rec != nullptr))
+       Record(draw);
+ 
+@@ -553,7 +676,7 @@ namespace dxvk {
+           m_depth = rt;
+         }
+ 
+-        if (m_set.motion && draw.type == 'I' && EnsureTargets(desc->Width, desc->Height)) {
++        if (m_motion && draw.type == 'I' && EnsureTargets(desc->Width, desc->Height)) {
+           if (!m_bound1) {
+             SetTarget1(m_objectRt.ptr());
+             if (!m_objectCleared) {
+@@ -570,7 +693,7 @@ namespace dxvk {
+       scene &= m_prePass;
+     }
+ 
+-    SetAdjust(scene ? std::array<float, 4> { m_jitterX, m_jitterY, 0.0f, 0.0f } : std::array<float, 4> { });
++    SetSceneDraw(scene);
+   }
+ 
+ 
+@@ -612,41 +735,72 @@ namespace dxvk {
+     args.jitter[0] = m_jitterX; args.jitter[1] = m_jitterY;
+     args.view = m_set.view; args.viewScale = m_set.viewScale;
+ 
+-    auto view = [] (D3D9CommonTexture* tex, bool storage) {
+-      const auto& image = tex->GetImage();
+-      DxvkImageViewKey key = { };
+-      key.viewType = VK_IMAGE_VIEW_TYPE_2D;
+-      key.format = image->info().format;
+-      key.usage = storage ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
+-      key.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+-      key.mipIndex = 0u; key.mipCount = 1u; key.layerIndex = 0u; key.layerCount = 1u;
+-      return image->createView(key);
+-    };
++    if (m_motionCs == nullptr)
++      m_motionCs = CreateShader("Pulse motion", d3d9_pulse_motion, 2u, 2u, sizeof(args));
+ 
+-    auto texture = [] (IDirect3DTexture9* tex) { return static_cast<D3D9Texture2D*>(tex)->GetCommonTexture(); };
++    Dispatch(m_motionCs, 2u, { m_depth->GetCommonTexture(), CommonTexture(m_objectTex.ptr()),
++      CommonTexture(MotionTarget()), CommonTexture(m_viewTex.ptr()) }, &args, sizeof(args), m_screenW, m_screenH);
++  }
+ 
+-    m_device->EmitCs([
+-      cArgs = args, cShader = m_motionCs,
+-      cDepth = view(m_depth->GetCommonTexture(), false), cObject = view(texture(m_objectTex.ptr()), false),
+-      cMotion = view(texture(m_motionTex.ptr()), true), cView = view(texture(m_viewTex.ptr()), true)
+-    ] (DxvkContext* ctx) mutable {
+-      constexpr auto stage = VK_SHADER_STAGE_COMPUTE_BIT;
+-      uint32_t w = uint32_t(cArgs.size[0]), h = uint32_t(cArgs.size[1]);
+-      ctx->bindShader<stage>(Rc<DxvkShader>(cShader));
+-      ctx->bindResourceImageView(stage, 64u, std::move(cDepth));
+-      ctx->bindResourceImageView(stage, 65u, std::move(cObject));
+-      ctx->bindResourceImageView(stage, 66u, std::move(cMotion));
+-      ctx->bindResourceImageView(stage, 67u, std::move(cView));
+-      ctx->pushData(stage, 0u, sizeof(cArgs), &cArgs);
+-      ctx->dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+-      for (uint32_t i = 0; i < 4u; i++)
+-        ctx->bindResourceImageView(stage, 64u + i, nullptr);
+-    });
+ 
+-    // The dispatch used the same memory as the graphics shaders' push data
+-    m_device->m_dirty.set(D3D9DeviceDirtyFlag::PushDataShared, D3D9DeviceDirtyFlag::PushDataVs,
+-      D3D9DeviceDirtyFlag::PushDataFfvs, D3D9DeviceDirtyFlag::PushDataFfps);
+-    m_adjust = { -1.0f, 0.0f, 0.0f, 0.0f };
++  IDirect3DTexture9* D3D9Pulse::MotionTarget() const {
++    return m_dlaa ? m_link->GetView(0).motion.ptr() : m_motionTex.ptr();
++  }
++
++
++  void D3D9Pulse::SmoothScene() {
++    auto scene = m_scene->GetCommonTexture();
++    auto desc = scene->Desc();
++    bool hdr = desc->Format == EnumerateFormat(D3DFMT_A16B16G16R16F);
++
++    if (desc->Width != m_linkFormat.width || desc->Height != m_linkFormat.height)
++      return;
++
++    D3DFORMAT format = hdr ? D3DFMT_A16B16G16R16F : D3DFMT_A8B8G8R8;
++
++    if (m_resultTex != nullptr) {
++      auto old = CommonTexture(m_resultTex.ptr())->Desc();
++      if (old->Width != desc->Width || old->Height != desc->Height || old->Format != EnumerateFormat(format))
++        m_resultTex = nullptr;
++    }
++
++    if (m_resultTex == nullptr && FAILED(CreateStorageTexture(desc->Width, desc->Height, format, &m_resultTex)))
++      return;
++
++    // The HDR scene has white at 0.75 and lamps up to about 4. In linear light, or with less room
++    // above white, DLSS makes small lamps darker (preset K most of all)
++    float scale = !hdr ? 1.0f : m_set.linear ? 0.75f : m_set.hdrScale;
++    struct { uint32_t size[2], linear; float scale; } args = { { desc->Width, desc->Height }, uint32_t(m_set.linear), scale };
++
++    if (m_inputCs == nullptr) {
++      m_inputCs = CreateShader("Pulse input", d3d9_pulse_input, 2u, 3u, sizeof(args));
++      m_outputCs = CreateShader("Pulse output", d3d9_pulse_output, 2u, 1u, sizeof(args));
++    }
++
++    const auto& view = m_link->GetView(0);
++
++    Dispatch(m_inputCs, 2u, { scene, m_depth->GetCommonTexture(), CommonTexture(view.color.ptr()),
++      CommonTexture(view.depth.ptr()), CommonTexture(view.output.ptr()) }, &args, sizeof(args), desc->Width, desc->Height);
++
++    PulseJob job = { };
++    job.type = PulseJobDlaa;
++    job.reset = m_cut || m_sentFrame + 1u != m_frame;
++    job.jitter[0] = m_jitterPixels[0] * m_set.jitterSign;
++    job.jitter[1] = m_jitterPixels[1] * m_set.jitterSign;
++
++    if (!m_set.bypass && !m_link->Submit(job))
++      return;
++
++    m_sentFrame = m_frame;
++
++    Dispatch(m_outputCs, 2u, { CommonTexture(view.output.ptr()), scene, CommonTexture(m_resultTex.ptr()) },
++      &args, sizeof(args), desc->Width, desc->Height);
++
++    Com<IDirect3DSurface9> result;
++    m_resultTex->GetSurfaceLevel(0, &result);
++    m_busy = true;
++    m_device->StretchRect(result.ptr(), nullptr, m_scene.ptr(), nullptr, D3DTEXF_NONE);
++    m_busy = false;
+   }
+ 
+ 
+@@ -673,6 +827,38 @@ namespace dxvk {
+   }
+ 
+ 
++  // The finished picture of this frame, green only, one frame after the other in one file
++  void D3D9Pulse::DumpBackBuffer(IDirect3DSwapChain9* pChain) {
++    Com<IDirect3DSurface9> back, copy;
++    D3DSURFACE_DESC desc;
++    D3DLOCKED_RECT rect;
++
++    if (FAILED(pChain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &back)) || FAILED(back->GetDesc(&desc))
++     || FAILED(m_device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy, nullptr))
++     || FAILED(m_device->GetRenderTargetData(back.ptr(), copy.ptr()))
++     || FAILED(copy->LockRect(&rect, nullptr, D3DLOCK_READONLY))) {
++      m_dumpLeft = 0u;
++      return;
++    }
++
++    if (FILE* f = std::fopen("pulse_back.raw", m_dumpIndex ? "ab" : "wb")) {
++      std::vector<uint8_t> line(desc.Width);
++      for (uint32_t y = 0; y < desc.Height; y++) {
++        auto p = reinterpret_cast<const uint8_t*>(rect.pBits) + y * rect.Pitch;
++        for (uint32_t x = 0; x < desc.Width; x++) line[x] = p[4u * x + 1u];
++        std::fwrite(line.data(), 1, line.size(), f);
++      }
++      std::fclose(f);
++    }
++
++    copy->UnlockRect();
++    m_dumpIndex++;
++
++    if (!--m_dumpLeft)
++      std::rename("pulse_back.raw", "pulse_back_done.raw");
++  }
++
++
+   void D3D9Pulse::OnClear(DWORD flags, D3DCOLOR color, float z) {
+     if (unlikely(m_rec != nullptr)) {
+       std::fprintf(m_rec, "C %u %u rt=%s ds=%s flags=%lx color=%lx z=%g\n", m_frame, m_draw,
+@@ -688,29 +874,42 @@ namespace dxvk {
+     }
+ 
+     // The game copies the finished 3D picture before its post-processing
+-    if (m_busy || !m_prePass || m_sceneDone || m_scene == nullptr || pSrc != m_scene.ptr())
++    if (m_busy || m_passive || !m_prePass || m_sceneDone || m_scene == nullptr || pSrc != m_scene.ptr())
+       return;
+ 
+     m_sceneDone = true;
+ 
+-    if (m_set.motion)
++    if (m_motion)
+       FinishMotion();
+ 
+-    if (m_dumpLeft && (!m_set.cutDump || m_dumpIndex || m_cut)) {
++    bool dump = m_dumpLeft && !m_set.back && (!m_set.cutDump || m_dumpIndex || m_cut);
++
++    if (unlikely(dump)) {
+       m_busy = true;
+       Dump("color", m_scene.ptr());
+-      Dump("depth", m_depth.ptr());
+-      if (m_objectCleared) {
++      m_busy = false;
++    }
++
++    if (m_dlaa && m_objectCleared)
++      SmoothScene();
++
++    if (unlikely(dump)) {
++      m_busy = true;
++      if (m_sentFrame == m_frame)
++        Dump("result", m_scene.ptr());
++      if (!m_set.colorOnly)
++        Dump("depth", m_depth.ptr());
++      if (!m_set.colorOnly && m_objectCleared) {
+         Com<IDirect3DSurface9> motion;
+-        m_motionTex->GetSurfaceLevel(0, &motion);
++        MotionTarget()->GetSurfaceLevel(0, &motion);
+         Dump("object", m_objectRt.ptr());
+         Dump("motion", motion.ptr());
+       }
+       m_busy = false;
+ 
+       if (FILE* f = std::fopen("pulse_dump.txt", m_dumpIndex ? "a" : "w")) {
+-        std::fprintf(f, "{\"i\":%u,\"frame\":%u,\"jitter\":[%.9g,%.9g],\"cut\":%d,\"moved\":%.6g,\"turned\":%.6g,\"matched\":%u,\"unmatched\":%u,\"jumped\":%u,\"view\":[",
+-          m_dumpIndex, m_frame, m_jitterX, m_jitterY, int(m_cut), m_moved, m_turned, m_matched, m_unmatched, m_jumped);
++        std::fprintf(f, "{\"i\":%u,\"frame\":%u,\"dlaa\":%d,\"jitter\":[%.9g,%.9g],\"cut\":%d,\"moved\":%.6g,\"turned\":%.6g,\"matched\":%u,\"unmatched\":%u,\"jumped\":%u,\"view\":[",
++          m_dumpIndex, m_frame, int(m_sentFrame == m_frame), m_jitterX, m_jitterY, int(m_cut), m_moved, m_turned, m_matched, m_unmatched, m_jumped);
+         for (uint32_t i = 0; i < 16; i++) std::fprintf(f, "%s%.12g", i ? "," : "", m_now.view[i]);
+         std::fprintf(f, "],\"viewProj\":[");
+         for (uint32_t i = 0; i < 16; i++) std::fprintf(f, "%s%.12g", i ? "," : "", m_now.viewProj[i]);
+@@ -726,7 +925,30 @@ namespace dxvk {
+ 
+ 
+   void D3D9Pulse::OnPresent(IDirect3DSwapChain9* pChain) {
+-    if (m_set.view && m_sceneDone && m_objectCleared) {
++    bool test = m_device->m_d3d9Options.pulseTest;
++
++    if (unlikely(test)) {
++      if (!(m_frame % 16u)) {
++        ReadSettings();
++
++        if (FILE* f = m_dumpLeft ? nullptr : std::fopen("pulse.dump", "r")) {
++          if (std::fscanf(f, "%u", &m_dumpLeft) != 1) m_dumpLeft = 2u;
++          std::fclose(f);
++          std::remove("pulse.dump");
++          m_dumpIndex = 0u;
++        }
++      }
++
++      if (m_dumpLeft && m_set.back)
++        DumpBackBuffer(pChain);
++    }
++
++    if (m_passive) {
++      m_frame++;
++      return;
++    }
++
++    if (m_set.view && m_viewRt != nullptr && m_sceneDone && m_objectCleared) {
+       Com<IDirect3DSurface9> back;
+       if (SUCCEEDED(pChain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &back))) {
+         m_busy = true;
+@@ -750,7 +972,7 @@ namespace dxvk {
+         std::remove("pulse.rec");
+         std::rename("pulse_rec.tmp", "pulse_rec.txt");
+       }
+-    } else if (!(m_frame % 16u)) {
++    } else if (test && !(m_frame % 16u)) {
+       // The file holds the number of frames to record
+       if (FILE* f = std::fopen("pulse.rec", "r")) {
+         if (std::fscanf(f, "%u", &m_recLeft) != 1 || !m_recLeft)
+@@ -763,33 +985,29 @@ namespace dxvk {
+ 
+     if (unlikely(m_set.log)) {
+       if (!m_log && (m_log = std::fopen("pulse_log.csv", "w")))
+-        std::fprintf(m_log, "frame,ms,scene,cut,moved,turned,matched,unmatched,jumped\n");
++        std::fprintf(m_log, "frame,ms,scene,cut,moved,turned,matched,unmatched,jumped,dlaa,gpu_us\n");
+       if (m_log)
+-        std::fprintf(m_log, "%u,%.3f,%d,%d,%.5g,%.5g,%u,%u,%u\n", m_frame,
++        std::fprintf(m_log, "%u,%.3f,%d,%d,%.5g,%.5g,%u,%u,%u,%d,%u\n", m_frame,
+           std::chrono::duration<double, std::milli>(dxvk::high_resolution_clock::now().time_since_epoch()).count(),
+-          int(m_sceneDone), int(m_prePass && m_cut), m_moved, m_turned, m_matched, m_unmatched, m_jumped);
++          int(m_sceneDone), int(m_prePass && m_cut), m_moved, m_turned, m_matched, m_unmatched, m_jumped,
++          int(m_sentFrame == m_frame), m_link->GpuMicros());
+     } else if (unlikely(m_log != nullptr)) {
+       std::fclose(m_log);
+       m_log = nullptr;
+     }
+ 
+-    if (!(m_frame % 16u)) {
+-      ReadSettings();
+-
+-      if (FILE* f = m_dumpLeft ? nullptr : std::fopen("pulse.dump", "r")) {
+-        if (std::fscanf(f, "%u", &m_dumpLeft) != 1) m_dumpLeft = 2u;
+-        std::fclose(f);
+-        std::remove("pulse.dump");
+-        m_dumpIndex = 0u;
+-      }
+-    }
+-
+     auto now = dxvk::high_resolution_clock::now();
+     // The game runs up to two frames ahead, so a slow frame shows up in later ones
+     m_frameTimes[m_frame % m_frameTimes.size()] = std::clamp(std::chrono::duration<double>(now - m_presentTime).count(), 0.0, 0.1);
+     m_frameTime = *std::max_element(m_frameTimes.begin(), m_frameTimes.end());
+     m_presentTime = now;
+ 
++    if (m_scene != nullptr) {
++      auto desc = m_scene->GetCommonTexture()->Desc();
++      m_linkFormat.width = desc->Width;
++      m_linkFormat.height = desc->Height;
++    }
++
+     // Get ready for the next frame
+     std::swap(m_now, m_last);
+     m_now.data.clear();
+@@ -801,14 +1019,22 @@ namespace dxvk {
+     m_depth = nullptr;
+     m_scene = nullptr;
+ 
++    // Neither jitter nor motion is of any use without DLSS, except to tests that turned it off
++    m_linkFormat.preset = uint32_t(m_set.preset);
++    m_linkFormat.linear = m_set.linear;
++    m_dlaa = m_link->Update(m_linkFormat) && m_set.dlaa;
++    m_motion = m_set.motion && (m_dlaa || !m_set.dlaa);
++
+     float x = m_set.fixedX, y = m_set.fixedY;   // pixels, y down
+ 
+-    if (m_set.jitter) {
++    if (m_set.jitter && (m_dlaa || !m_set.dlaa)) {
+       m_phase = m_phase % uint32_t(m_set.jitter) + 1u;
+       x += Halton(m_phase, 2u) - 0.5f;
+       y += Halton(m_phase, 3u) - 0.5f;
+     }
+ 
++    m_jitterPixels[0] = x;
++    m_jitterPixels[1] = y;
+     m_jitterX = m_screenW ?  2.0f * x / float(m_screenW) : 0.0f;
+     m_jitterY = m_screenH ? -2.0f * y / float(m_screenH) : 0.0f;
+ 
+diff --git a/src/d3d9/d3d9_pulse.h b/src/d3d9/d3d9_pulse.h
+index 550edf3c..effdf927 100644
+--- a/src/d3d9/d3d9_pulse.h
++++ b/src/d3d9/d3d9_pulse.h
+@@ -3,6 +3,7 @@
+ #include <array>
+ #include <cstdint>
+ #include <cstdio>
++#include <memory>
+ #include <string>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -10,12 +11,14 @@
+ 
+ #include "d3d9_include.h"
+ #include "d3d9_format.h"
++#include "d3d9_pulse_link.h"
+ 
+ #include "../dxvk/dxvk_shader.h"
+ #include "../util/util_vector.h"
+ 
+ namespace dxvk {
+ 
++  class D3D9CommonTexture;
+   class D3D9DeviceEx;
+   class D3D9Surface;
+   class D3D9VertexShader;
+@@ -53,16 +56,25 @@ namespace dxvk {
+     UINT  minVertex, vertexCount, start, primCount;
+   };
+ 
+-  /** Settings; read from pulse.cfg now and then so that tests can change them live. */
++  /** Settings. Tests can change them live in pulse.cfg. */
+   struct PulseSettings {
+-    int   jitter = 0;           // number of sub-pixel positions, 0 for none
+-    int   motion = 0;           // write motion vectors
++    int   dlaa   = 1;           // smooth the scene with DLSS
++    int   preset = 0;           // DLSS model
++    float mipBias = 0.0f;
++    int   jitter = 16;          // number of sub-pixel positions, 0 for none
++    float jitterSign = 1.0f;    // -1 tells DLSS the wrong way round (tests)
++    int   motion = 1;           // write motion vectors
+     int   view   = 0;           // show the motion vectors on screen
+     float viewScale = 0.05f;    // brightness per pixel of motion
+     int   cameraOnly = 0;       // ignore objects' own movement (tests)
+     float fixedX = 0.0f, fixedY = 0.0f;   // constant offset in pixels (tests)
+     int   log = 0;              // one line per frame in pulse_log.csv
+     int   cutDump = 0;          // start dumps at the next camera cut
++    int   colorOnly = 0;        // dump the scene without its depth and motion
++    int   linear = 0;           // give DLSS linear light instead of values as displayed
++    float hdrScale = 4.0f;      // the HDR scene is divided by this
++    int   bypass = 0;           // convert to and fro but leave out DLSS
++    int   back = 0;             // dump the finished picture instead of the scene
+   };
+ 
+   /** Everything that identifies the same piece of geometry in two frames. */
+@@ -117,6 +129,12 @@ namespace dxvk {
+     void OnSetRenderTarget(DWORD index);
+     void OnReset();
+ 
++    /** Called before a target is made. True if it needs no multisampling. */
++    bool OnCreateTarget(UINT width, UINT height, D3DFORMAT format, D3DMULTISAMPLE_TYPE multiSample);
++
++    /** Added to the texture detail level of the current draw. */
++    float LodBias() const { return m_lodBias; }
++
+     /** Float constants to use in place of the application's, or null. */
+     const Vector4* VsConstants() const { return m_vsConstants; }
+ 
+@@ -133,6 +151,17 @@ namespace dxvk {
+     uint32_t    m_frame = 0u;
+     uint32_t    m_draw  = 0u;
+ 
++    // Helper process. Without it nothing here changes the picture.
++    std::unique_ptr<PulseLink> m_link;
++    PulseLinkFormat m_linkFormat;
++    bool        m_decided = false, m_passive = false;
++    bool        m_dlaa = false;         // in this frame
++    bool        m_motion = false;       // in this frame
++    uint32_t    m_sentFrame = ~0u;      // newest frame that went through DLSS
++    float       m_lodBias = 0.0f;
++    Rc<DxvkShader> m_inputCs, m_outputCs;
++    Com<IDirect3DTexture9> m_resultTex;
++
+     // Recorder
+     FILE*       m_rec = nullptr;
+     uint32_t    m_recLeft = 0u;
+@@ -142,6 +171,7 @@ namespace dxvk {
+     PulseSettings m_set;
+     FILE*       m_log = nullptr;
+     float       m_jitterX = 0.0f, m_jitterY = 0.0f;   // clip units
++    float       m_jitterPixels[2] = { };              // y down
+     uint32_t    m_matched = 0u, m_unmatched = 0u, m_jumped = 0u;
+     uint32_t    m_screenW = 0u, m_screenH = 0u, m_phase = 0u;
+     std::array<float, 4> m_adjust = { };
+@@ -165,6 +195,7 @@ namespace dxvk {
+     uint32_t    m_dumpLeft = 0u, m_dumpIndex = 0u;
+ 
+     void ReadSettings();
++    void ReleaseTargets();
+     bool EnsureTargets(uint32_t width, uint32_t height);
+     bool BeginMotionDraw(const PulseDraw& draw, PulseShaderInfo* vs);
+     void StartPrePass(const PulseShaderInfo* vs);
+@@ -172,7 +203,16 @@ namespace dxvk {
+     void SetAdjust(const std::array<float, 4>& adjust);
+     HRESULT CreateStorageTexture(uint32_t w, uint32_t h, D3DFORMAT format, IDirect3DTexture9** ppTexture);
+     void FinishMotion();
++    void SmoothScene();
++    void SetSceneDraw(bool scene);
++    Rc<DxvkShader> CreateShader(const char* name, SpirvCodeBuffer code, uint32_t inputs, uint32_t outputs, uint32_t pushSize);
++    IDirect3DTexture9* MotionTarget() const;
++
++    /** Runs a compute shader over the whole picture. The textures are its inputs, then its outputs. */
++    void Dispatch(const Rc<DxvkShader>& shader, uint32_t inputs, std::vector<D3D9CommonTexture*> textures,
++      const void* args, uint32_t argSize, uint32_t width, uint32_t height);
+     void Dump(const char* name, IDirect3DSurface9* pSurface);
++    void DumpBackBuffer(IDirect3DSwapChain9* pChain);
+ 
+     PulseShaderInfo* Find(const void* pShader) {
+       auto e = m_shaders.find(pShader);
+diff --git a/src/d3d9/d3d9_pulse_link.cpp b/src/d3d9/d3d9_pulse_link.cpp
+new file mode 100644
+index 00000000..ee0ce279
+--- /dev/null
++++ b/src/d3d9/d3d9_pulse_link.cpp
+@@ -0,0 +1,388 @@
++#include "d3d9_pulse_link.h"
++
++#include "d3d9_device.h"
++
++namespace dxvk {
++
++  // The driver gives up on a wait after 5 seconds and the game loses its device
++  constexpr double   HangTime    = 0.4;    // seconds
++  constexpr double   OpenTime    = 20.0;
++  constexpr double   StartTime   = 30.0;
++  constexpr double   HealthyTime = 60.0;   // after this long, earlier failures are forgotten
++  constexpr uint32_t MaxRestarts = 3u;
++
++  using LinkClock = dxvk::high_resolution_clock;
++
++
++  PulseLink::PulseLink(D3D9DeviceEx* pDevice)
++  : m_device(pDevice) {
++    static std::atomic<uint32_t> s_count = { 0u };
++
++    std::wstring id = std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(s_count++);
++    std::wstring mapName = L"Local\\pulse-map-" + id, wakeName = L"Local\\pulse-wake-" + id;
++
++    m_map  = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(PulseShared), mapName.c_str());
++    m_wake = CreateEventW(nullptr, FALSE, FALSE, wakeName.c_str());
++
++    if (m_map)
++      m_shared = static_cast<PulseShared*>(MapViewOfFile(m_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(PulseShared)));
++
++    HMODULE self = nullptr;
++    WCHAR path[MAX_PATH] = { };
++    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++      reinterpret_cast<LPCWSTR>(&HealthyTime), &self);
++    GetModuleFileNameW(self, path, MAX_PATH);
++    m_folder = path;
++    m_folder.resize(m_folder.find_last_of(L'\\') + 1u);
++    m_command = L"\"" + m_folder + L"pulse-dlss.exe\" " + mapName + L" " + wakeName;
++
++    if (!m_shared || !m_wake || GetFileAttributesW((m_folder + L"pulse-dlss.exe").c_str()) == INVALID_FILE_ATTRIBUTES) {
++      Logger::warn("Pulse: no pulse-dlss.exe beside this DLL");
++      m_state = State::Off;
++      return;
++    }
++
++    m_shared->magic = PulseMagic;
++    m_shared->size = sizeof(PulseShared);
++    m_shared->parentPid = GetCurrentProcessId();
++
++    // Ends the helper with this process even if the helper itself no longer reacts
++    if ((m_job = CreateJobObjectW(nullptr, nullptr))) {
++      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = { };
++      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++      SetInformationJobObject(m_job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
++    }
++
++    m_thread = dxvk::thread([this] { Run(); });
++  }
++
++
++  PulseLink::~PulseLink() {
++    // At the end of the process all threads are gone already, and the helper follows by itself
++    if (this_thread::isInModuleDetachment()) {
++      if (m_thread.joinable())
++        m_thread.detach();
++      return;
++    }
++
++    Shutdown();
++
++    if (m_shared) UnmapViewOfFile(m_shared);
++    if (m_map)    CloseHandle(m_map);
++    if (m_wake)   CloseHandle(m_wake);
++    if (m_job)    CloseHandle(m_job);
++  }
++
++
++  void PulseLink::Shutdown() {
++    m_stop = true;
++
++    if (m_thread.joinable())
++      m_thread.join();
++
++    Release();
++
++    std::lock_guard lock(m_mutex);
++    m_state = State::Off;
++
++    if (m_process) {
++      InterlockedExchange(&m_shared->quit, 1);
++      SetEvent(m_wake);
++      WaitForSingleObject(m_process, 500);
++      EndProcess();
++    }
++  }
++
++
++  bool PulseLink::StartProcess() {
++    m_shared->status = PulseHelperStarting;
++    m_shared->quit = 0;
++    m_shared->generation = 0;
++    m_shared->ack = 0;
++    m_shared->published = 0;
++    m_shared->starts++;
++
++    STARTUPINFOW startup = { };
++    startup.cb = sizeof(startup);
++    PROCESS_INFORMATION info = { };
++
++    std::wstring command = m_command;
++
++    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE,
++        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, m_folder.c_str(), &startup, &info)) {
++      Logger::err(str::format("Pulse: cannot start the DLSS helper: ", GetLastError()));
++      return false;
++    }
++
++    if (m_job && !AssignProcessToJobObject(m_job, info.hProcess))
++      Logger::warn(str::format("Pulse: the DLSS helper is not in a job: ", GetLastError()));
++
++    ResumeThread(info.hThread);
++    CloseHandle(info.hThread);
++    m_process = info.hProcess;
++    return true;
++  }
++
++
++  void PulseLink::EndProcess() {
++    if (!m_process)
++      return;
++
++    TerminateProcess(m_process, 9);
++    CloseHandle(m_process);
++    m_process = nullptr;
++  }
++
++
++  // Lets the GPU go on when nobody else will
++  void PulseLink::ReleaseGpu() {
++    if (m_out != nullptr && m_out->GetCompletedValue() < m_number)
++      m_out->SignalCpu(m_number);
++  }
++
++
++  void PulseLink::GoDown(const char* reason) {
++    ReleaseGpu();
++    EndProcess();
++
++    bool again = m_restarts < MaxRestarts;
++    m_state = again ? State::Down : State::Off;
++    Logger::warn(str::format("Pulse: the DLSS helper ", reason, again ? "; starting it again" : "; going on without it"));
++  }
++
++
++  void PulseLink::Run() {
++    env::setThreadName("pulse-link");
++
++    auto last = LinkClock::now();
++    double inState = 0.0, stalled = 0.0;
++    uint64_t lastOut = 0u;
++    State lastState = State::Down;
++
++    { std::lock_guard lock(m_mutex);
++      if (!StartProcess()) {
++        m_state = State::Off;
++        return;
++      }
++    }
++
++    while (!m_stop) {
++      Sleep(5);
++
++      // A pause of the whole program must not count as one of the helper
++      auto now = LinkClock::now();
++      double step = std::min(std::chrono::duration<double>(now - last).count(), 0.02);
++      last = now;
++
++      std::lock_guard lock(m_mutex);
++      State state = m_state;
++
++      if (state == State::Off)
++        return;
++
++      inState = state == lastState ? inState + step : 0.0;
++      stalled = state == lastState ? stalled : 0.0;
++      lastState = state;
++
++      if (state == State::Down) {
++        if (inState > 1.0) {
++          m_restarts++;
++          m_state = StartProcess() ? State::Starting : State::Off;
++        }
++        continue;
++      }
++
++      if (WaitForSingleObject(m_process, 0) == WAIT_OBJECT_0) {
++        DWORD code = 0u;
++        GetExitCodeProcess(m_process, &code);
++        // One that could not start before will not do so the next time
++        if (m_shared->status == PulseHelperFailed)
++          m_restarts = MaxRestarts;
++        GoDown(str::format("is gone (", code, ")").c_str());
++        continue;
++      }
++
++      if (state == State::Starting) {
++        if (m_shared->status == PulseHelperReady)
++          m_state = State::Ready;
++        else if (inState > StartTime)
++          GoDown("does not start");
++      } else if (state == State::Opening) {
++        if (m_shared->ack == m_shared->generation) {
++          if (m_shared->ackOk)
++            m_state = State::Alive;
++        } else if (inState > OpenTime) {
++          GoDown("does not open the images");
++        }
++      } else if (state == State::Alive) {
++        uint64_t in = m_in->GetCompletedValue(), out = m_out->GetCompletedValue();
++        stalled = in > out && out == lastOut ? stalled + step : 0.0;
++        lastOut = out;
++
++        if (stalled > HangTime)
++          GoDown("does not answer");
++        else if (inState > HealthyTime)
++          m_restarts = 0u;
++      }
++    }
++  }
++
++
++  bool PulseLink::WaitReady(uint32_t milliseconds) {
++    for (uint32_t i = 0; i < milliseconds / 5u; i++) {
++      State state = m_state;
++
++      if (state != State::Starting)
++        return state != State::Down && state != State::Off;
++
++      Sleep(5);
++    }
++
++    return false;
++  }
++
++
++  // The GPU must be done with the images and fences before they are replaced
++  bool PulseLink::Drain() {
++    if (m_out == nullptr || !m_number)
++      return true;
++
++    if (m_out->WaitCpu(m_number, uint32_t(HangTime * 1000.0)) == S_OK)
++      return true;
++
++    ReleaseGpu();
++    return false;
++  }
++
++
++  bool PulseLink::CreateImages(const PulseLinkFormat& format) {
++    ID3D9VkSharedSync* sync = &m_device->m_sharedSync;
++    View& view = m_views[0];
++    HANDLE handles[4] = { };
++
++    if (FAILED(sync->CreateSharedTexture(format.width, format.height, D3DFMT_A16B16G16R16F, &view.color,  &handles[0]))
++     || FAILED(sync->CreateSharedTexture(format.width, format.height, D3DFMT_R32F,          &view.depth,  &handles[1]))
++     || FAILED(sync->CreateSharedTexture(format.width, format.height, D3DFMT_G16R16F,       &view.motion, &handles[2]))
++     || FAILED(sync->CreateSharedTexture(format.width, format.height, D3DFMT_A16B16G16R16F, &view.output, &handles[3])))
++      return false;
++
++    for (auto& images : m_shared->view)
++      images = PulseViewImages();
++
++    auto id = [] (HANDLE handle) { return uint32_t(uintptr_t(handle)); };
++    m_shared->view[0] = { format.width, format.height, id(handles[0]), id(handles[1]), id(handles[2]), id(handles[3]) };
++    return true;
++  }
++
++
++  bool PulseLink::GiveGeneration() {
++    ID3D9VkSharedSync* sync = &m_device->m_sharedSync;
++
++    // New fences each time: a helper that died may have left the old ones in any state
++    m_in = nullptr;
++    m_out = nullptr;
++
++    if (FAILED(sync->CreateSharedFence(m_number, &m_in)) || FAILED(sync->CreateSharedFence(m_number, &m_out)))
++      return false;
++
++    auto give = [this] (ID3D9VkSharedFence* fence, uint32_t* to) {
++      HANDLE mine = nullptr, theirs = nullptr;
++      if (FAILED(fence->GetSharedHandle(&mine)))
++        return false;
++      bool ok = DuplicateHandle(GetCurrentProcess(), mine, m_process, &theirs, 0, FALSE, DUPLICATE_SAME_ACCESS);
++      CloseHandle(mine);
++      *to = uint32_t(uintptr_t(theirs));
++      return ok;
++    };
++
++    if (!give(m_in.ptr(), &m_shared->fenceIn) || !give(m_out.ptr(), &m_shared->fenceOut))
++      return false;
++
++    m_shared->preset = m_format.preset;
++    m_shared->linear = m_format.linear;
++    m_shared->firstJob = m_number + 1u;
++    InterlockedExchange(&m_shared->published, LONG(m_number));
++    InterlockedIncrement(&m_shared->generation);
++    SetEvent(m_wake);
++    return true;
++  }
++
++
++  bool PulseLink::Update(const PulseLinkFormat& format) {
++    State state = m_state;
++
++    if (!format.width || state == State::Starting || state == State::Down || state == State::Off)
++      return false;
++
++    bool changed = !(format == m_format) || m_views[0].color == nullptr;
++
++    if (state == State::Opening || (state == State::Alive && !changed))
++      return state == State::Alive;
++
++    std::lock_guard lock(m_mutex);
++    state = m_state;
++
++    if (state != State::Ready && state != State::Alive)
++      return false;
++
++    if (!Drain()) {
++      GoDown("does not answer");
++      return false;
++    }
++
++    if (changed) {
++      for (auto& view : m_views)
++        view = View();
++      m_format = format;
++
++      if (!CreateImages(format)) {
++        Logger::err("Pulse: cannot share images");
++        GoDown("is of no use");
++        m_state = State::Off;
++        return false;
++      }
++    }
++
++    if (!GiveGeneration()) {
++      GoDown("cannot be given the images");
++      return false;
++    }
++
++    m_state = State::Opening;
++    return false;
++  }
++
++
++  bool PulseLink::Submit(PulseJob& job) {
++    std::lock_guard lock(m_mutex);
++
++    if (m_state != State::Alive)
++      return false;
++
++    ID3D9VkSharedSync* sync = &m_device->m_sharedSync;
++    job.number = ++m_number;
++    m_shared->job[m_number % PulseJobRing] = job;
++    InterlockedExchange(&m_shared->published, LONG(m_number));
++    SetEvent(m_wake);
++
++    sync->QueueSignal(m_in.ptr(), m_number);
++    sync->QueueWait(m_out.ptr(), m_number);
++    return true;
++  }
++
++
++  void PulseLink::Release() {
++    std::lock_guard lock(m_mutex);
++
++    if (m_state == State::Alive || m_state == State::Opening) {
++      if (Drain())
++        m_state = State::Ready;
++      else
++        GoDown("does not answer");
++    }
++
++    for (auto& view : m_views)
++      view = View();
++  }
++
++}
+diff --git a/src/d3d9/d3d9_pulse_link.h b/src/d3d9/d3d9_pulse_link.h
+new file mode 100644
+index 00000000..90a03ccf
+--- /dev/null
++++ b/src/d3d9/d3d9_pulse_link.h
+@@ -0,0 +1,113 @@
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <string>
++
++#include "d3d9_include.h"
++#include "d3d9_pulse_proto.h"
++#include "d3d9_shared_sync.h"
++
++#include "../util/thread.h"
++
++namespace dxvk {
++
++  class D3D9DeviceEx;
++
++  /** What the images that are shared with the helper have to be like. */
++  struct PulseLinkFormat {
++    uint32_t width = 0u, height = 0u;
++    uint32_t preset = 0u;
++    bool     linear = false;
++
++    bool operator == (const PulseLinkFormat& o) const {
++      return width == o.width && height == o.height && preset == o.preset && linear == o.linear;
++    }
++  };
++
++  /**
++   * \brief Connection to the 64-bit process that runs DLSS
++   *
++   * Starts pulse-dlss.exe from the folder of this DLL. The game never waits for it on the CPU
++   * while playing; the GPU does, and a thread ends that wait when the helper dies or hangs, and
++   * then starts it again in the background.
++   */
++  class PulseLink {
++
++  public:
++
++    struct View {
++      Com<IDirect3DTexture9> color, depth, motion, output;
++    };
++
++    PulseLink(D3D9DeviceEx* pDevice);
++    ~PulseLink();
++
++    /** Waits until it is known if DLSS can be used. */
++    bool WaitReady(uint32_t milliseconds);
++
++    /** Once per frame: moves the start-up along without waiting. True when jobs can be sent. */
++    bool Update(const PulseLinkFormat& format);
++
++    bool Alive() const { return m_state.load() == State::Alive; }
++    bool Off()   const { return m_state.load() == State::Off; }
++
++    const View& GetView(uint32_t view) const { return m_views[view]; }
++
++    /**
++     * Everything recorded so far, then the job, then everything recorded later.
++     * Sets the number of the job. False when there is no helper.
++     */
++    bool Submit(PulseJob& job);
++
++    /** Lets go of the images. The next Update makes new ones. */
++    void Release();
++
++    /** Stops the helper for good. */
++    void Shutdown();
++
++    uint32_t GpuMicros() const { return m_shared ? uint32_t(m_shared->gpuMicros) : 0u; }
++
++  private:
++
++    enum class State : uint32_t {
++      Starting,   // process is on its way
++      Ready,      // can use DLSS, has no images yet
++      Opening,    // has been given images
++      Alive,
++      Down,       // died; will be started again
++      Off,        // stays away
++    };
++
++    D3D9DeviceEx*       m_device;
++
++    std::atomic<State>  m_state = { State::Starting };
++    std::atomic<bool>   m_stop  = { false };
++    dxvk::mutex         m_mutex;        // state changes, fences and process
++    dxvk::thread        m_thread;
++
++    PulseShared*        m_shared  = nullptr;
++    HANDLE              m_map     = nullptr;
++    HANDLE              m_wake    = nullptr;
++    HANDLE              m_process = nullptr;
++    HANDLE              m_job     = nullptr;
++    std::wstring        m_command, m_folder;
++
++    std::array<View, PulseMaxViews> m_views;
++    PulseLinkFormat     m_format;
++    Com<ID3D9VkSharedFence> m_in, m_out;
++    uint32_t            m_number = 0u;   // newest job
++    uint32_t            m_restarts = 0u;
++
++    void Run();
++    bool StartProcess();
++    void EndProcess();
++    void ReleaseGpu();
++    bool Drain();
++    bool CreateImages(const PulseLinkFormat& format);
++    bool GiveGeneration();
++    void GoDown(const char* reason);
++
++  };
++
++}
+diff --git a/src/d3d9/d3d9_pulse_proto.h b/src/d3d9/d3d9_pulse_proto.h
+new file mode 100644
+index 00000000..e7e61019
+--- /dev/null
++++ b/src/d3d9/d3d9_pulse_proto.h
+@@ -0,0 +1,68 @@
++#pragma once
++
++// What the game's process (32-bit) and the DLSS helper (64-bit) share. The layout must be the
++// same in both, so there are only 32-bit fields. The helper is in the folder dlss/ of the series.
++
++#include <windows.h>
++#include <cstdint>
++
++constexpr uint32_t PulseMagic    = 0x31534c50u;  // "PLS1"
++constexpr uint32_t PulseMaxViews = 2u;           // one, or left and right eye
++constexpr uint32_t PulseJobRing  = 16u;
++
++enum PulseHelperStatus : LONG {
++  PulseHelperStarting = 0,
++  PulseHelperReady    = 1,   // DLSS can be used
++  PulseHelperFailed   = 2,   // it cannot; the reason is in the helper's log
++};
++
++/** Images of one view, as D3DKMT global handles. An unused view has no size. */
++struct PulseViewImages {
++  uint32_t width, height;
++  uint32_t color;            // A16B16G16R16F
++  uint32_t depth;            // R32F, 0 near and 1 far
++  uint32_t motion;           // G16R16F, pixels, to where a point was in the last frame
++  uint32_t output;           // A16B16G16R16F
++};
++
++/**
++ * One request. Job number n may start when the fence "in" reaches n; the helper raises
++ * the fence "out" to n when it is done. Other kinds of work get a type of their own.
++ */
++enum PulseJobType : uint32_t {
++  PulseJobDlaa = 1u,
++};
++
++struct PulseJob {
++  uint32_t number;
++  uint32_t type;
++  uint32_t view;
++  uint32_t reset;            // nothing before this frame is of use
++  float    jitter[2];        // pixels the picture was moved by, y down
++};
++
++struct PulseShared {
++  uint32_t magic;
++  uint32_t size;             // sizeof(PulseShared)
++  uint32_t parentPid;
++  uint32_t starts;           // times that a helper was started
++
++  volatile LONG status;      // PulseHelperStatus
++  volatile LONG quit;
++
++  // A generation is one set of images and fences. The game fills it in and then raises
++  // "generation"; the helper opens everything and copies the number to "ack".
++  volatile LONG generation;
++  volatile LONG ack;
++  volatile LONG ackOk;
++  uint32_t preset;           // NVIDIA's number of the DLSS model
++  uint32_t linear;           // the picture is linear light, not values as displayed
++  uint32_t fenceIn;          // NT handles that are valid in the helper
++  uint32_t fenceOut;
++  uint32_t firstJob;
++  PulseViewImages view[PulseMaxViews];
++
++  volatile LONG published;   // newest job that is complete
++  volatile LONG gpuMicros;   // GPU time of a recent job
++  PulseJob job[PulseJobRing];
++};
+diff --git a/src/d3d9/meson.build b/src/d3d9/meson.build
+index c1fd04b6..792ddcea 100644
+--- a/src/d3d9/meson.build
++++ b/src/d3d9/meson.build
+@@ -8,7 +8,9 @@ d3d9_shaders = files([
+   'shaders/d3d9_convert_w11v11u10.comp',
+   'shaders/d3d9_convert_nv12.comp',
+   'shaders/d3d9_convert_yv12.comp',
++  'shaders/d3d9_pulse_input.comp',
+   'shaders/d3d9_pulse_motion.comp',
++  'shaders/d3d9_pulse_output.comp',
+   'shaders/d3d9_fixed_function_vert.vert',
+   'shaders/d3d9_fixed_function_frag.frag',
+   'shaders/d3d9_fixed_function_frag_sample.frag',
+@@ -50,6 +52,7 @@ d3d9_src = [
+   'd3d9_interop.cpp',
+   'd3d9_shared_sync.cpp',
+   'd3d9_pulse.cpp',
++  'd3d9_pulse_link.cpp',
+   'd3d9_pulse_shader.cpp',
+   'd3d9_on_12.cpp',
+   'd3d9_bridge.cpp',
+diff --git a/src/d3d9/shaders/d3d9_pulse_input.comp b/src/d3d9/shaders/d3d9_pulse_input.comp
+new file mode 100644
+index 00000000..0c9ec608
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_pulse_input.comp
+@@ -0,0 +1,38 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++
++// Copies the finished 3D scene and its depth into the images that DLSS reads.
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 0) uniform texture2D sceneImage;
++layout(set = 0, binding = 1) uniform texture2D depthImage;
++layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D colorOut;
++layout(set = 0, binding = 3, r32f) writeonly uniform image2D depthOut;
++layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D resultOut;
++
++layout(push_constant) uniform info_t {
++  uvec2 size;
++  uint  linear;     // tests only
++  float scale;
++} info;
++
++void main() {
++  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(p, ivec2(info.size))))
++    return;
++
++  vec3 color = texelFetch(sceneImage, p, 0).rgb;
++
++  // Values as displayed, as the game works with them. One bad pixel would stay in the history of
++  // DLSS, hence the limits; min and max also get rid of NaN.
++  color = min(max(color, vec3(0.0)), vec3(16.0)) / info.scale;
++
++  if (info.linear != 0u)
++    color = pow(color, vec3(2.2));
++
++  imageStore(colorOut, p, vec4(color, 1.0));
++  imageStore(depthOut, p, vec4(texelFetch(depthImage, p, 0).r));
++
++  // Shown as it is if DLSS never gets to this frame
++  imageStore(resultOut, p, vec4(color, 1.0));
++}
+diff --git a/src/d3d9/shaders/d3d9_pulse_output.comp b/src/d3d9/shaders/d3d9_pulse_output.comp
+new file mode 100644
+index 00000000..bcabfc30
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_pulse_output.comp
+@@ -0,0 +1,31 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++#extension GL_EXT_shader_image_load_formatted : require
++
++// Turns the picture from DLSS back into what the game expects in its scene.
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 0) uniform texture2D resultImage;
++layout(set = 0, binding = 1) uniform texture2D sceneImage;
++layout(set = 0, binding = 2) writeonly uniform image2D sceneOut;
++
++layout(push_constant) uniform info_t {
++  uvec2 size;
++  uint  linear;
++  float scale;
++} info;
++
++void main() {
++  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(p, ivec2(info.size))))
++    return;
++
++  vec3 color = max(texelFetch(resultImage, p, 0).rgb, vec3(0.0));
++
++  if (info.linear != 0u)
++    color = pow(color, vec3(1.0 / 2.2));
++
++  color *= info.scale;
++
++  imageStore(sceneOut, p, vec4(color, texelFetch(sceneImage, p, 0).a));
++}
+-- 
+2.56.1
+

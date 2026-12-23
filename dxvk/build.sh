@@ -1,7 +1,9 @@
 #!/bin/sh
-# Builds the 32-bit d3d9.dll (named dxvk.dll) for NovaFix's local DXVK slot.
+# Builds the 32-bit d3d9.dll (named dxvk.dll) for NovaFix's local DXVK slot, and the 64-bit DLSS helper.
 #   ./build.sh OUTDIR
-# Needs git, meson, ninja, glslang and MinGW-w64 GCC for i686.
+# Needs git, meson, ninja, glslang, MinGW-w64 GCC for i686 and x86_64, and:
+#   DLSS_SDK  a checkout of NVIDIA's DLSS SDK (https://github.com/NVIDIA/DLSS), for its headers and
+#             nvngx_dlss.dll, which is copied to OUTDIR. Without it there is no DLAA.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?usage: build.sh OUTDIR}
@@ -22,3 +24,13 @@ fi
 ninja -C "$work/build32"
 cp "$work/build32/src/d3d9/d3d9.dll" "$out/dxvk.dll"
 [ -f "$out/dxvk.conf" ] || echo "d3d9.pulse = True" > "$out/dxvk.conf"
+
+if [ -z "${DLSS_SDK:-}" ]; then
+  echo "DLSS_SDK is not set: no helper built, the game keeps its own anti-aliasing"
+  exit
+fi
+x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wno-unknown-pragmas -static -s -municode -mwindows \
+  "$here/dlss/helper.cpp" -o "$out/pulse-dlss.exe" \
+  -I"$work/dxvk/src/d3d9" -I"$work/dxvk/include/vulkan/include" -I"$DLSS_SDK/include" -ld3d12 -ldxgi
+cp "$DLSS_SDK/lib/Windows_x86_64/rel/nvngx_dlss.dll" "$out/"
+echo "nvngx_dlss.dll is NVIDIA's: keep it for your own installation, don't redistribute it or commit it"

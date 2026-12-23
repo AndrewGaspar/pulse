@@ -11,8 +11,8 @@ game files, and nothing here changes the game's executable on disk or its Steam 
 | HUD kept inside the centred 16:9 area on ultrawide | working in the field, in battle and in menus |
 | True HDR | working ([below](#hdr)), with optional brighter sky, sun and crystal highlights |
 | Settings in [Quiver](https://github.com/AndrewGaspar/quiver), no launcher window | working ([below](#quiver-mod)); changing them while a Steam game runs is new and not confirmed in play yet |
-| DLAA | works in a stand-alone test ([`experiments/dlss-helper`](experiments/dlss-helper)); the game now supplies the inputs it needs (jitter, depth, motion vectors: [`dxvk`](dxvk)), not joined up yet |
-| Frame generation | works in the same test, not in the game yet |
+| DLAA | working, as an anti-aliasing choice for NVIDIA RTX cards ([below](#dlaa)); 4x MSAA is still the default |
+| Frame generation | works in a stand-alone test ([`experiments/dlss-helper`](experiments/dlss-helper)), not in the game yet |
 | Stereo 3D | first proof, in development |
 | Ambient occlusion, soft shadows | planned |
 
@@ -73,7 +73,28 @@ them all). Those marked "live" change within a second of saving the file. The HD
   in-game menu (`F10`, or press both sticks).
 
 In the lab, at 5120x1440 on an RTX 5090, basic HDR didn't lower the frame rate in battle; it used
-about 560 MB more video memory. The later extras haven't been timed yet.
+about 560 MB more video memory. The later extras cost about 0.1 ms a frame.
+
+## DLAA
+
+NVIDIA's DLSS at full resolution in place of the game's MSAA. The game is 32-bit and DLSS isn't, so a changed
+[DXVK](dxvk) passes the 3D scene to a small 64-bit helper program and puts the result back before the HUD is drawn.
+
+RTX 5090, 5120x1440, HDR with all extras, no frame limit:
+
+| | field | battle | card's power (field) |
+|---|---|---|---|
+| 4x MSAA | 296 fps | 260 fps | 289 W |
+| 8x MSAA | 296 fps | 263 fps | 336 W |
+| DLAA | 274 fps | 248 fps | 426 W |
+
+With a still camera, hair and leaves are smoother than with 8x MSAA. Known faults:
+
+- In a picture taken while the camera turned, thin loose hairs were mostly lost with DLAA. MSAA kept them.
+- In the lab, the game sometimes stood still for 1 to 5 seconds inside the graphics driver, and one start with DLAA
+  hung. The short stops happened with MSAA as well. The cause isn't known.
+
+"16x MSAA" is gone from the settings: on this card the game made 8x of it.
 
 ## Quiver mod
 
@@ -83,6 +104,14 @@ skips the launcher's window, using the launcher's own "Do not show this window a
 ```sh
 novafix/build.sh && quiver/package.sh
 quiver mods steam:292120 install quiver/.work/package
+```
+
+For DLAA, build `dxvk/` too (see [its notes](dxvk/README.md)) and add its output folder. That package holds
+NVIDIA's `nvngx_dlss.dll`, so it is for your own installation, not for passing on:
+
+```sh
+DLSS_SDK=/path/to/DLSS dxvk/build.sh OUTDIR
+DLAA=OUTDIR quiver/package.sh
 ```
 
 With a Quiver that can't change a running Steam game's settings yet, package with
