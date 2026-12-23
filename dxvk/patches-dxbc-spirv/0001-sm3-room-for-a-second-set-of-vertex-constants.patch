@@ -1,0 +1,13 @@
+diff --git i/sm3/sm3_resources.cpp w/sm3/sm3_resources.cpp
+index a92dd48..3526351 100644
+--- i/sm3/sm3_resources.cpp
++++ w/sm3/sm3_resources.cpp
+@@ -26,7 +26,7 @@ void ResourceMap::initialize(ir::Builder& builder) {
+ 
+   uint32_t constCountFloat = isSwvp
+     ? MaxFloatConstantsSoftware
+-    : (shaderType == ShaderType::ePixel ? MaxFloatConstantsPS : MaxFloatConstantsVS);
++    : (shaderType == ShaderType::ePixel ? MaxFloatConstantsPS : 2u * MaxFloatConstantsVS); /* twice: shaders that also see the previous constants */
+ 
+   uint32_t constCountOther = isSwvp
+     ? MaxOtherConstantsSoftware

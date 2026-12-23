@@ -1,0 +1,1617 @@
+From e9eab969142d8e97a7785f2996ea7a4fb3022798 Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:22:23 -0700
+Subject: [PATCH 3/3] [d3d9] Track the 3D scene of Final Fantasy XIII: jitter
+ and motion vectors
+
+With d3d9.pulse = True:
+- no multisampling
+- draws of the 3D scene are told apart from shadow maps, full-screen
+  passes and the HUD, and only they get the camera jitter
+- each object is matched with itself in the frame before, and the depth
+  pre-pass writes how far every pixel moved, skinning included
+- a compute pass fills the rest from the camera's movement and detects cuts
+
+Settings, recordings and dumps for tests are files beside the game's exe;
+see README.md of the patch series.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_device.cpp                |  54 +-
+ src/d3d9/d3d9_device.h                  |   9 +
+ src/d3d9/d3d9_options.cpp               |   1 +
+ src/d3d9/d3d9_options.h                 |   3 +
+ src/d3d9/d3d9_pulse.cpp                 | 819 ++++++++++++++++++++++++
+ src/d3d9/d3d9_pulse.h                   | 203 ++++++
+ src/d3d9/d3d9_pulse_shader.cpp          | 178 +++++
+ src/d3d9/d3d9_pulse_shader.h            |  26 +
+ src/d3d9/d3d9_swapchain.cpp             |   3 +
+ src/d3d9/meson.build                    |   3 +
+ src/d3d9/shaders/d3d9_pulse_motion.comp |  55 ++
+ 11 files changed, 1351 insertions(+), 3 deletions(-)
+ create mode 100644 src/d3d9/d3d9_pulse.cpp
+ create mode 100644 src/d3d9/d3d9_pulse.h
+ create mode 100644 src/d3d9/d3d9_pulse_shader.cpp
+ create mode 100644 src/d3d9/d3d9_pulse_shader.h
+ create mode 100644 src/d3d9/shaders/d3d9_pulse_motion.comp
+
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index a6259af7..f36df601 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -467,6 +467,9 @@ namespace dxvk {
+ 
+     m_deviceLostState = D3D9DeviceLostState::Ok;
+ 
++    if (unlikely(m_pulse != nullptr))
++      m_pulse->OnReset();
++
+     if (!m_d3dCompatibility.test(D3DCompatibility::D3D9Ex)) {
+       // The internal references are always cleared, regardless of whether the Reset call succeeds.
+       ResetState(pPresentationParameters);
+@@ -1268,6 +1271,9 @@ namespace dxvk {
+           D3DTEXTUREFILTERTYPE Filter) {
+     D3D9DeviceLock lock = LockDevice();
+ 
++    if (unlikely(m_pulse != nullptr))
++      m_pulse->OnStretchRect(pSourceSurface, pDestSurface);
++
+     D3D9Surface* dst = static_cast<D3D9Surface*>(pDestSurface);
+     D3D9Surface* src = static_cast<D3D9Surface*>(pSourceSurface);
+ 
+@@ -1698,6 +1704,9 @@ namespace dxvk {
+     if (unlikely(rt != nullptr && rt->GetDevice() != this))
+       return D3DERR_INVALIDCALL;
+ 
++    if (unlikely(m_pulse != nullptr))
++      m_pulse->OnSetRenderTarget(RenderTargetIndex);
++
+     return SetRenderTargetInternal(RenderTargetIndex, pRenderTarget);
+   }
+ 
+@@ -1953,6 +1962,9 @@ namespace dxvk {
+       return D3D_OK;
+ 
+     D3D9DeviceLock lock = LockDevice();
++
++    if (unlikely(m_pulse != nullptr))
++      m_pulse->OnClear(Flags, Color, Z);
+     BindFramebuffer();
+ 
+     // D3DCLEAR_ZBUFFER and D3DCLEAR_STENCIL are invalid flags
+@@ -3082,6 +3094,8 @@ namespace dxvk {
+     if (unlikely(!PrimitiveCount))
+       return D3D_OK;
+ 
++    PulseDrawScope pulseDraw(m_pulse.get(), { 'P', PrimitiveType, 0, 0u, 0u, StartVertex, PrimitiveCount });
++
+     bool dynamicSysmemVBOs = false;
+ 
+     uint32_t firstIndex     = 0;
+@@ -3134,6 +3148,8 @@ namespace dxvk {
+     if (unlikely(!PrimitiveCount || !NumVertices))
+       return D3D_OK;
+ 
++    PulseDrawScope pulseDraw(m_pulse.get(), { 'I', PrimitiveType, BaseVertexIndex, MinVertexIndex, NumVertices, StartIndex, PrimitiveCount });
++
+     bool dynamicSysmemVBOs = false;
+     bool dynamicSysmemIBO = false;
+ 
+@@ -3198,6 +3214,8 @@ namespace dxvk {
+     if (unlikely(!PrimitiveCount))
+       return D3D_OK;
+ 
++    PulseDrawScope pulseDraw(m_pulse.get(), { 'U', PrimitiveType, 0, 0u, 0u, 0u, PrimitiveCount });
++
+     PrepareDraw(PrimitiveType, false, false);
+ 
+     uint32_t vertexCount = GetVertexCount(PrimitiveType, PrimitiveCount);
+@@ -3252,6 +3270,8 @@ namespace dxvk {
+     if (unlikely(!PrimitiveCount || !NumVertices))
+       return D3D_OK;
+ 
++    PulseDrawScope pulseDraw(m_pulse.get(), { 'V', PrimitiveType, 0, MinVertexIndex, NumVertices, 0u, PrimitiveCount });
++
+     PrepareDraw(PrimitiveType, false, false);
+ 
+     uint32_t vertexCount = GetVertexCount(PrimitiveType, PrimitiveCount);
+@@ -3594,6 +3614,11 @@ namespace dxvk {
+       pFunction,
+       uint32_t(bytecodeLength)));
+ 
++    if (unlikely(m_pulse != nullptr)) {
++      D3D9DeviceLock lock = LockDevice();
++      m_pulse->OnShader(*ppShader, true, pFunction, bytecodeLength);
++    }
++
+     return D3D_OK;
+   }
+ 
+@@ -3952,6 +3977,11 @@ namespace dxvk {
+       pFunction,
+       uint32_t(bytecodeLength)));
+ 
++    if (unlikely(m_pulse != nullptr)) {
++      D3D9DeviceLock lock = LockDevice();
++      m_pulse->OnShader(*ppShader, false, pFunction, bytecodeLength);
++    }
++
+     return D3D_OK;
+   }
+ 
+@@ -4348,6 +4378,12 @@ namespace dxvk {
+           DWORD               Usage) {
+     InitReturnPtr(ppSurface);
+ 
++    // The picture is smoothed over time instead
++    if (unlikely(m_pulse != nullptr)) {
++      MultiSample = D3DMULTISAMPLE_NONE;
++      MultisampleQuality = 0;
++    }
++
+     if (unlikely(ppSurface == nullptr))
+       return D3DERR_INVALIDCALL;
+ 
+@@ -4483,6 +4519,12 @@ namespace dxvk {
+           DWORD               Usage) {
+     InitReturnPtr(ppSurface);
+ 
++    // The picture is smoothed over time instead
++    if (unlikely(m_pulse != nullptr)) {
++      MultiSample = D3DMULTISAMPLE_NONE;
++      MultisampleQuality = 0;
++    }
++
+     if (unlikely(ppSurface == nullptr))
+       return D3DERR_INVALIDCALL;
+ 
+@@ -6039,7 +6081,8 @@ namespace dxvk {
+     uint32_t dynamicFloatCount = 0u;
+ 
+     if (ShaderType == D3D9ShaderType::VertexShader)
+-      dynamicFloatCount = layout->getLayout(D3D9ConstantType::Float).computeConstantCount(constants.changedFloatCount);
++      dynamicFloatCount = layout->getLayout(D3D9ConstantType::Float).computeConstantCount(
++        GetVsFloatConstants() == m_state.vsConsts->fConsts ? constants.changedFloatCount : ~0u);
+ 
+     bool isDynamicallyIndexed = ShaderType == D3D9ShaderType::VertexShader
+       && layout->getLayout(D3D9ConstantType::Float).isDynamicallyIndexed();
+@@ -6088,7 +6131,7 @@ namespace dxvk {
+       copyArgs.boolBufferSize = staticSize - staticOffset;
+ 
+       if (ShaderType == D3D9ShaderType::VertexShader) {
+-        copyArgs.constFloatApi = m_state.vsConsts->fConsts;
++        copyArgs.constFloatApi = GetVsFloatConstants();
+         copyArgs.constIntApi = m_state.vsConsts->iConsts;
+         copyArgs.constBoolApi = m_state.vsConsts->bConsts;
+       } else {
+@@ -6115,7 +6158,7 @@ namespace dxvk {
+ 
+       copyArgs.floatBuffer = buffer.Alloc(dynamicSize);
+       copyArgs.floatBufferSize = dynamicSize;
+-      copyArgs.constFloatApi = m_state.vsConsts->fConsts;
++      copyArgs.constFloatApi = GetVsFloatConstants();
+ 
+       layout->copyConstantData(copyArgs);
+ 
+@@ -7881,7 +7924,12 @@ namespace dxvk {
+ 
+     m_shaderOptions.d3d9FloatEmulation = m_d3d9Options.d3d9FloatEmulation;
+     m_shaderOptions.isSWVP = CanSWVP();
++
++    if (m_d3d9Options.pulse && !m_pulse)
++      m_pulse = std::make_unique<D3D9Pulse>(this);
++
+     m_shaderOptions.forceSamplerTypeSpecConstants = m_d3d9Options.forceSamplerTypeSpecConstants;
++    m_shaderOptions.adjustPosition = m_d3d9Options.pulse;
+   }
+ 
+ 
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index 89b61fd5..4fbaa208 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -21,6 +21,7 @@
+ 
+ #include "d3d9_interop.h"
+ #include "d3d9_shared_sync_impl.h"
++#include "d3d9_pulse.h"
+ #include "d3d9_on_12.h"
+ 
+ #include <cstdint>
+@@ -226,6 +227,7 @@ namespace dxvk {
+     friend struct D3D9WindowContext;
+     friend class D3D9ConstantBuffer;
+     friend class D3D9SharedSync;
++    friend class D3D9Pulse;
+     friend class D3D9UserDefinedAnnotation;
+     friend class DxvkLegacyD3DDeviceBridge;
+     friend D3D9VkInteropDevice;
+@@ -1690,6 +1692,13 @@ namespace dxvk {
+     // m_state should be declared last (i.e. freed first), because it
+     // references objects that can call back into the device when freed.
+     Direct3DState9                  m_state;
++
++    std::unique_ptr<D3D9Pulse>      m_pulse;
++
++    const Vector4* GetVsFloatConstants() const {
++      const Vector4* own = m_pulse != nullptr ? m_pulse->VsConstants() : nullptr;
++      return own ? own : m_state.vsConsts->fConsts;
++    }
+     D3D9PushData                    m_pushData = {};
+     D3D9SpecData                    m_specData = {};
+ 
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+index bc98dc99..2b510b87 100644
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -58,6 +58,7 @@ namespace dxvk {
+     this->disableA8RT                   = config.getOption<bool>        ("d3d9.disableA8RT",                   false);
+     this->memoryTrackTest               = config.getOption<bool>        ("d3d9.memoryTrackTest",               false);
+     this->forceSamplerTypeSpecConstants = config.getOption<bool>        ("d3d9.forceSamplerTypeSpecConstants", false);
++    this->pulse                         = config.getOption<bool>        ("d3d9.pulse",                         false);
+     this->forceSampleRateShading        = config.getOption<bool>        ("d3d9.forceSampleRateShading",        false);
+     this->forceAspectRatio              = config.getOption<std::string> ("d3d9.forceAspectRatio",              "");
+     this->forceRefreshRate              = config.getOption<int32_t>     ("d3d9.forceRefreshRate",              0u);
+diff --git a/src/d3d9/d3d9_options.h b/src/d3d9/d3d9_options.h
+index afb13119..49b1b28f 100644
+--- a/src/d3d9/d3d9_options.h
++++ b/src/d3d9/d3d9_options.h
+@@ -175,6 +175,9 @@ namespace dxvk {
+ 
+     /// Add an extra front buffer to make GetFrontBufferData() work correctly when the swapchain only has a single buffer
+     bool extraFrontbuffer;
++
++    /// Track the 3D scene of one game (see d3d9_pulse.h). Off unless asked for.
++    bool pulse;
+   };
+ 
+ }
+diff --git a/src/d3d9/d3d9_pulse.cpp b/src/d3d9/d3d9_pulse.cpp
+new file mode 100644
+index 00000000..bc1397fb
+--- /dev/null
++++ b/src/d3d9/d3d9_pulse.cpp
+@@ -0,0 +1,819 @@
++#include "d3d9_pulse.h"
++#include "d3d9_pulse_shader.h"
++
++#include "d3d9_device.h"
++#include "d3d9_initializer.h"
++#include "d3d9_shader.h"
++#include "d3d9_surface.h"
++#include "d3d9_texture.h"
++
++#include "../dxvk/dxvk_shader_spirv.h"
++
++#include <algorithm>
++#include <d3d9_pulse_motion.h>
++
++#include <cmath>
++#include <cstring>
++
++namespace dxvk {
++
++  static uint64_t HashBytes(const void* data, size_t size) {
++    // FNV-1a
++    uint64_t h = 0xcbf29ce484222325ull;
++    auto p = reinterpret_cast<const uint8_t*>(data);
++    for (size_t i = 0; i < size; i++)
++      h = (h ^ p[i]) * 0x100000001b3ull;
++    return h;
++  }
++
++
++  using Mat = std::array<double, 16>;   // rows; points are row vectors
++
++  static Mat Load(const Vector4* p) {
++    Mat m;
++    for (uint32_t i = 0; i < 16; i++) m[i] = reinterpret_cast<const float*>(p)[i];
++    return m;
++  }
++
++  static Mat Mul(const Mat& a, const Mat& b) {
++    Mat r = { };
++    for (uint32_t i = 0; i < 4; i++)
++      for (uint32_t j = 0; j < 4; j++)
++        for (uint32_t k = 0; k < 4; k++)
++          r[4 * i + j] += a[4 * i + k] * b[4 * k + j];
++    return r;
++  }
++
++  static bool Invert(const Mat& m, Mat& out) {
++    double a[4][8] = { };
++    for (uint32_t i = 0; i < 4; i++) {
++      for (uint32_t j = 0; j < 4; j++) a[i][j] = m[4 * i + j];
++      a[i][4 + i] = 1.0;
++    }
++    for (uint32_t c = 0; c < 4; c++) {
++      uint32_t p = c;
++      for (uint32_t r = c + 1; r < 4; r++) if (std::abs(a[r][c]) > std::abs(a[p][c])) p = r;
++      if (std::abs(a[p][c]) < 1e-12) return false;
++      for (uint32_t j = 0; j < 8; j++) std::swap(a[c][j], a[p][j]);
++      double s = 1.0 / a[c][c];
++      for (uint32_t j = 0; j < 8; j++) a[c][j] *= s;
++      for (uint32_t r = 0; r < 4; r++) {
++        if (r == c) continue;
++        double f = a[r][c];
++        for (uint32_t j = 0; j < 8; j++) a[r][j] -= f * a[c][j];
++      }
++    }
++    for (uint32_t i = 0; i < 4; i++)
++      for (uint32_t j = 0; j < 4; j++) out[4 * i + j] = a[i][4 + j];
++    return true;
++  }
++
++  static float Halton(uint32_t i, uint32_t base) {
++    float f = 1.0f, r = 0.0f;
++    for (; i; i /= base) { f /= float(base); r += f * float(i % base); }
++    return r;
++  }
++
++
++  D3D9Pulse::D3D9Pulse(D3D9DeviceEx* pDevice)
++  : m_device(pDevice) {
++    Logger::info("Pulse: scene tracking is on");
++  }
++
++
++  D3D9Pulse::~D3D9Pulse() {
++    if (m_rec)
++      std::fclose(m_rec);
++  }
++
++
++  void D3D9Pulse::ParseConstants(PulseShaderInfo& info, const DWORD* pCode, size_t size) {
++    size_t count = size / 4u;
++
++    for (size_t i = 1u; i < count && pCode[i] != 0xffffu; ) {
++      DWORD token = pCode[i];
++
++      if ((token & 0xffffu) != 0xfffeu) {
++        // Instruction length is in bits 24-27 from shader model 2 on
++        i += 1u + ((token >> 24u) & 0xfu);
++        continue;
++      }
++
++      size_t length = (token >> 16u) & 0x7fffu;
++
++      if (length > 8u && i + length < count && pCode[i + 1u] == MAKEFOURCC('C', 'T', 'A', 'B')) {
++        auto base = reinterpret_cast<const char*>(&pCode[i + 2u]);
++        size_t bytes = (length - 1u) * 4u;
++        auto u32 = [&] (size_t at) { uint32_t v = 0u; if (at + 4u <= bytes) std::memcpy(&v, base + at, 4u); return v; };
++        auto u16 = [&] (size_t at) { uint16_t v = 0u; if (at + 2u <= bytes) std::memcpy(&v, base + at, 2u); return v; };
++
++        uint32_t constants = u32(12u);
++        uint32_t table = u32(16u);
++
++        for (uint32_t c = 0u; c < constants && c < 512u; c++) {
++          size_t entry = table + 20u * c;
++          uint32_t nameAt = u32(entry);
++          uint16_t set = u16(entry + 4u), reg = u16(entry + 6u), regs = u16(entry + 8u);
++
++          if (nameAt >= bytes)
++            continue;
++
++          std::string name(base + nameAt, strnlen(base + nameAt, bytes - nameAt));
++          info.names += str::format(" ", name, ":", "bifs"[set & 3u], reg, "+", regs);
++
++          if (set == 0u) {
++            if (name == "isSkining")            info.skinBool = reg;
++            if (name == "isUseInstancing")      info.instanceBool = reg;
++          } else if (set == 2u) {
++            info.floatEnd = std::max<uint16_t>(info.floatEnd, reg + regs);
++            if (name == "worldMatrix")          info.world = reg;
++            if (name == "worldViewMatrix")      info.worldView = reg;
++            if (name == "worldViewProjMatrix")  { info.wvp = reg; info.kind = PulseVsKind::Scene; }
++            if (name == "depthOffSetWVPMatrix") { info.decalWvp = reg; info.kind = PulseVsKind::Scene; }
++            if (name == "worldViewProjectionMatrix") { info.wvp = reg; info.kind = PulseVsKind::Shadow; }
++            if (name == "viewProjectionMatrix") info.viewProj = reg;
++            if (name == "s_viewProjectionMatrix") { info.viewProj = reg; info.kind = PulseVsKind::Effect; }
++            if (name == "viewITMatrix")         info.viewIT = reg;
++            if (name == "jointMatrices")        { info.joints = reg; info.jointCount = regs; }
++          }
++        }
++
++        if (info.kind == PulseVsKind::Other && info.worldView >= 0 && info.viewProj >= 0)
++          info.kind = PulseVsKind::PrePass;
++      }
++
++      i += 1u + length;
++    }
++  }
++
++
++  void D3D9Pulse::OnShader(const void* pShader, bool isVertex, const DWORD* pCode, size_t size) {
++    PulseShaderInfo info = { };
++    info.hash = HashBytes(pCode, size);
++    ParseConstants(info, pCode, size);
++    m_shaders[pShader] = std::move(info);
++  }
++
++
++  std::string D3D9Pulse::Describe(IDirect3DSurface9* pSurface) const {
++    if (!pSurface)
++      return "-";
++
++    auto tex = static_cast<D3D9Surface*>(pSurface)->GetCommonTexture();
++    auto desc = tex->Desc();
++    return str::format(std::hex, uintptr_t(tex), std::dec, ":", desc->Width, "x", desc->Height,
++      ":", uint32_t(desc->Format), ":", uint32_t(desc->MultiSample));
++  }
++
++
++  void D3D9Pulse::DumpShader(const void* pShader, bool isVertex) {
++    auto info = Info(pShader);
++
++    if (!info || !m_dumped.insert(info->hash).second)
++      return;
++
++    std::vector<uint8_t> code;
++    UINT size = 0u;
++
++    if (isVertex) {
++      auto s = const_cast<D3D9VertexShader*>(static_cast<const D3D9VertexShader*>(pShader));
++      s->GetFunction(nullptr, &size); code.resize(size); s->GetFunction(code.data(), &size);
++    } else {
++      auto s = const_cast<D3D9PixelShader*>(static_cast<const D3D9PixelShader*>(pShader));
++      s->GetFunction(nullptr, &size); code.resize(size); s->GetFunction(code.data(), &size);
++    }
++
++    char path[96];
++    std::snprintf(path, sizeof(path), "pulse_%cs_%016llx.bin", isVertex ? 'v' : 'p', (unsigned long long)info->hash);
++
++    if (FILE* f = std::fopen(path, "wb")) {
++      std::fwrite(code.data(), 1, code.size(), f);
++      std::fclose(f);
++    }
++
++    std::fprintf(m_rec, "S %c %016llx kind=%u%s\n", isVertex ? 'v' : 'p',
++      (unsigned long long)info->hash, uint32_t(info->kind), info->names.c_str());
++  }
++
++
++  void D3D9Pulse::Record(const PulseDraw& draw) {
++    const auto& state = m_device->m_state;
++    auto vs = state.vertexShader.ptr();
++    auto ps = state.pixelShader.ptr();
++
++    if (vs) DumpShader(vs, true);
++    if (ps) DumpShader(ps, false);
++
++    auto vi = Info(vs), pi = Info(ps);
++    const auto& rs = state.renderStates;
++
++    std::fprintf(m_rec, "D %u %u %c rt=%s,%s ds=%s vp=%lu,%lu,%lu,%lu,%g,%g vs=%016llx ps=%016llx k=%u b=%x",
++      m_frame, m_draw, draw.type,
++      Describe(state.renderTargets[0].ptr()).c_str(), Describe(state.renderTargets[1].ptr()).c_str(),
++      Describe(state.depthStencil.ptr()).c_str(),
++      state.viewport.X, state.viewport.Y, state.viewport.Width, state.viewport.Height, state.viewport.MinZ, state.viewport.MaxZ,
++      (unsigned long long)(vi ? vi->hash : 0u), (unsigned long long)(pi ? pi->hash : 0u),
++      vi ? uint32_t(vi->kind) : 9u, state.vsConsts->bConsts[0]);
++
++    for (uint32_t i = 0; i < 4; i++) {
++      const auto& vb = state.vertexBuffers[i];
++      std::fprintf(m_rec, " v%u=%zx:%u:%u:%lx", i, size_t(vb.vertexBuffer.ptr()), vb.offset, vb.stride, state.streamFreq[i]);
++    }
++
++    std::fprintf(m_rec, " ib=%zx g=%u,%d,%u,%u,%u,%u z=%lu,%lu,%lu bl=%lu,%lu,%lu at=%lu cull=%lu cw=%lx,%lx sc=%lu",
++      size_t(state.indices.ptr()), uint32_t(draw.prim), draw.baseVertex, draw.minVertex, draw.vertexCount, draw.start, draw.primCount,
++      rs[D3DRS_ZENABLE], rs[D3DRS_ZWRITEENABLE], rs[D3DRS_ZFUNC],
++      rs[D3DRS_ALPHABLENDENABLE], rs[D3DRS_SRCBLEND], rs[D3DRS_DESTBLEND],
++      rs[D3DRS_ALPHATESTENABLE], rs[D3DRS_CULLMODE], rs[D3DRS_COLORWRITEENABLE], rs[D3DRS_COLORWRITEENABLE1], rs[D3DRS_SCISSORTESTENABLE]);
++
++    std::fprintf(m_rec, " tx=");
++    for (uint32_t i = 0; i < 6; i++) {
++      auto tex = GetCommonTexture(state.textures[i]);
++      std::fprintf(m_rec, "%s%zx", i ? "," : "", size_t(tex));
++    }
++
++    if (vi) {
++      auto matrix = [&] (const char* name, int reg) {
++        if (reg < 0 || reg > 252) return;
++        auto f = reinterpret_cast<const float*>(&state.vsConsts->fConsts[reg]);
++        std::fprintf(m_rec, " %s=", name);
++        for (uint32_t i = 0; i < 16; i++) std::fprintf(m_rec, "%s%.9g", i ? "," : "", f[i]);
++      };
++
++      matrix("world", vi->world);
++      matrix("wv", vi->worldView);
++      matrix("wvp", vi->wvp);
++      matrix("dwvp", vi->decalWvp);
++      matrix("vpm", vi->viewProj);
++      matrix("vit", vi->viewIT);
++
++      if (vi->joints >= 0)
++        std::fprintf(m_rec, " jh=%016llx", (unsigned long long)HashBytes(&state.vsConsts->fConsts[vi->joints], 16u * std::min<int>(vi->jointCount, 256 - vi->joints)));
++    }
++
++    std::fprintf(m_rec, "\n");
++  }
++
++
++  void D3D9Pulse::ReadSettings() {
++    PulseSettings s;
++
++    if (FILE* f = std::fopen("pulse.cfg", "r")) {
++      char name[32]; float a = 0.0f;
++      while (std::fscanf(f, "%31s %f", name, &a) == 2) {
++        std::string n = name;
++        if (n == "jitter")     s.jitter = int(a);
++        if (n == "motion")     s.motion = int(a);
++        if (n == "view")       s.view = int(a);
++        if (n == "scale")      s.viewScale = a;
++        if (n == "cameraonly") s.cameraOnly = int(a);
++        if (n == "fixedx")     s.fixedX = a;
++        if (n == "fixedy")     s.fixedY = a;
++        if (n == "log")        s.log = int(a);
++        if (n == "cutdump")    s.cutDump = int(a);
++      }
++      std::fclose(f);
++    }
++
++    m_set = s;
++  }
++
++
++  HRESULT D3D9Pulse::CreateStorageTexture(uint32_t w, uint32_t h, D3DFORMAT format, IDirect3DTexture9** ppTexture) {
++    D3D9_COMMON_TEXTURE_DESC desc = { };
++    desc.Width = w; desc.Height = h; desc.Depth = 1; desc.ArraySize = 1; desc.MipLevels = 1;
++    desc.Usage = D3DUSAGE_RENDERTARGET;
++    desc.Format = EnumerateFormat(format);
++    desc.Pool = D3DPOOL_DEFAULT;
++    desc.MultiSample = D3DMULTISAMPLE_NONE;
++    desc.ImageUsage = VK_IMAGE_USAGE_STORAGE_BIT;
++
++    HRESULT hr = D3D9CommonTexture::NormalizeTextureProperties(m_device, D3DRTYPE_TEXTURE, &desc);
++    if (FAILED(hr))
++      return hr;
++
++    try {
++      const Com<D3D9Texture2D> texture = new D3D9Texture2D(m_device, &desc,
++        m_device->IsD3DCompatibile(D3DCompatibility::D3D9Ex), nullptr, nullptr);
++      m_device->m_initializer->InitTexture(texture->GetCommonTexture());
++      m_device->m_losableResourceCounter++;
++      *ppTexture = texture.ref();
++      return D3D_OK;
++    } catch (const DxvkError& e) {
++      Logger::err(e.message());
++      return D3DERR_OUTOFVIDEOMEMORY;
++    }
++  }
++
++
++  bool D3D9Pulse::EnsureTargets(uint32_t width, uint32_t height) {
++    if (m_objectTex != nullptr) {
++      D3DSURFACE_DESC desc;
++      m_objectTex->GetLevelDesc(0, &desc);
++      if (desc.Width == width && desc.Height == height)
++        return true;
++      OnReset();
++    }
++
++    if (FAILED(m_device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &m_objectTex, nullptr))
++     || FAILED(CreateStorageTexture(width, height, D3DFMT_G16R16F, &m_motionTex))
++     || FAILED(CreateStorageTexture(width, height, D3DFMT_A8B8G8R8, &m_viewTex))) {
++      Logger::err("Pulse: could not create the motion textures");
++      OnReset();
++      m_set.motion = 0;
++      return false;
++    }
++
++    m_objectTex->GetSurfaceLevel(0, &m_objectRt);
++    m_viewTex->GetSurfaceLevel(0, &m_viewRt);
++
++    if (m_motionCs == nullptr) {
++      std::array<DxvkBindingInfo, 4> bindings;
++      for (uint32_t i = 0; i < bindings.size(); i++) {
++        bindings[i].set = 0u;
++        bindings[i].binding = i;
++        bindings[i].resourceIndex = 64u + i;
++        bindings[i].viewType = VK_IMAGE_VIEW_TYPE_2D;
++        bindings[i].descriptorType = i < 2u ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++        bindings[i].access = i < 2u ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_SHADER_WRITE_BIT;
++      }
++
++      DxvkSpirvShaderCreateInfo info;
++      info.bindingCount = bindings.size();
++      info.bindings = bindings.data();
++      info.localPushData = DxvkPushDataBlock(VK_SHADER_STAGE_COMPUTE_BIT, 0u, 96u, 4u, 0u);
++      info.debugName = "Pulse motion";
++      m_motionCs = new DxvkSpirvShader(info, d3d9_pulse_motion);
++    }
++
++    return true;
++  }
++
++
++  void D3D9Pulse::OnReset() {
++    m_objectRt = nullptr; m_viewRt = nullptr;
++    m_objectTex = nullptr; m_motionTex = nullptr; m_viewTex = nullptr;
++    m_depth = nullptr; m_scene = nullptr;
++    m_now = PulseHistory(); m_last = PulseHistory();
++    m_bound1 = false;
++  }
++
++
++  void D3D9Pulse::SetTarget1(IDirect3DSurface9* pSurface) {
++    m_busy = true;
++    m_device->SetRenderTarget(1, pSurface);
++    m_busy = false;
++    m_bound1 = pSurface != nullptr;
++  }
++
++
++  void D3D9Pulse::OnSetRenderTarget(DWORD index) {
++    // Our second target goes away before anything else can be drawn or cleared
++    if (m_bound1 && !m_busy)
++      SetTarget1(nullptr);
++  }
++
++
++  void D3D9Pulse::SetAdjust(const std::array<float, 4>& adjust) {
++    if (m_adjust == adjust)
++      return;
++
++    m_adjust = adjust;
++    m_device->EmitCs([cAdjust = adjust] (DxvkContext* ctx) {
++      ctx->pushData(VK_SHADER_STAGE_VERTEX_BIT, D3D9PulsePushData::Offset, sizeof(cAdjust), cAdjust.data());
++    });
++  }
++
++
++  void D3D9Pulse::StartPrePass(const PulseShaderInfo* vs) {
++    auto c = m_device->m_state.vsConsts->fConsts;
++    m_prePass = true;
++
++    // The view and projection are the same for all draws; take them from the first
++    Mat inverse;
++    if (vs->world >= 0 && vs->worldView >= 0 && Invert(Load(&c[vs->world]), inverse)) {
++      m_now.view = Mul(inverse, Load(&c[vs->worldView]));
++      m_now.viewProj = Mul(inverse, Load(&c[vs->wvp]));
++      m_now.valid = true;
++    }
++
++    m_cut = !m_now.valid || !m_last.valid;
++
++    if (!m_cut) {
++      // Movement of the camera between the two frames, in last frame's view space
++      Mat lastInverse, nowInverse;
++      if (Invert(m_last.view, lastInverse) && Invert(m_now.view, nowInverse)) {
++        double distance = 0.0, trace = 0.0;
++        for (uint32_t i = 0; i < 3; i++)
++          distance += std::pow(nowInverse[12 + i] - lastInverse[12 + i], 2.0);
++        for (uint32_t i = 0; i < 3; i++)
++          for (uint32_t j = 0; j < 3; j++)
++            trace += nowInverse[4 * i + j] * lastInverse[4 * i + j];
++        m_moved = std::sqrt(distance);
++        m_turned = std::acos(std::clamp((trace - 1.0) * 0.5, -1.0, 1.0)) * 57.29577951;
++        // The game's own camera stays under 30 units and 200 degrees per second
++        m_cut = m_moved > 0.5 + 60.0 * m_frameTime || m_turned > 3.0 + 400.0 * m_frameTime;
++      } else {
++        m_cut = true;
++      }
++    }
++  }
++
++
++  bool D3D9Pulse::BeginMotionDraw(const PulseDraw& draw, PulseShaderInfo* vs) {
++    auto& state = m_device->m_state;
++    auto ps = Find(state.pixelShader.ptr());
++
++    if (!ps || !m_now.valid)
++      return false;
++
++    m_busy = true;
++
++    if (!vs->motionTried) {
++      vs->motionTried = true;
++      std::vector<DWORD> code;
++      UINT size = 0u;
++      state.vertexShader->GetFunction(nullptr, &size); code.resize(size / 4u);
++      state.vertexShader->GetFunction(code.data(), &size);
++      code = PulseAddPreviousPosition(code.data(), code.size(), vs->floatEnd);
++      Com<IDirect3DVertexShader9> shader;
++      if (!code.empty() && vs->floatEnd <= 256u && SUCCEEDED(m_device->CreateVertexShader(code.data(), &shader)))
++        vs->motionVs = static_cast<D3D9VertexShader*>(shader.ptr());
++      else
++        Logger::warn(str::format("Pulse: no motion for vertex shader ", std::hex, vs->hash));
++    }
++
++    if (!ps->motionTried) {
++      ps->motionTried = true;
++      std::vector<DWORD> code;
++      UINT size = 0u;
++      state.pixelShader->GetFunction(nullptr, &size); code.resize(size / 4u);
++      state.pixelShader->GetFunction(code.data(), &size);
++      code = PulseAddMotionOutput(code.data(), code.size());
++      Com<IDirect3DPixelShader9> shader;
++      if (!code.empty() && SUCCEEDED(m_device->CreatePixelShader(code.data(), &shader)))
++        ps->motionPs = static_cast<D3D9PixelShader*>(shader.ptr());
++      else
++        Logger::warn(str::format("Pulse: no motion for pixel shader ", std::hex, ps->hash));
++    }
++
++    m_busy = false;
++
++    const uint32_t count = vs->floatEnd;
++    const Vector4* now = state.vsConsts->fConsts;
++
++    PulseDrawKey key = { };
++    key.vs = vs->hash;
++    key.vb = state.vertexBuffers[0].vertexBuffer.ptr();
++    key.vbOffset = state.vertexBuffers[0].offset;
++    key.ib = state.indices.ptr();
++    key.baseVertex = draw.baseVertex;
++    key.start = draw.start;
++    key.count = draw.primCount;
++    key.bools = state.vsConsts->bConsts[0] & 3u;
++
++    uint32_t at = uint32_t(m_now.data.size());
++    m_now.data.insert(m_now.data.end(), now, now + count);
++    m_now.draws[key].push_back({ at, false });
++
++    if (vs->motionVs == nullptr || ps->motionPs == nullptr)
++      return false;
++
++    // Of last frame's draws of this geometry, take the nearest one that is still free
++    const Vector4* last = nullptr;
++
++    if (!m_cut) {
++      auto e = m_last.draws.find(key);
++      if (e != m_last.draws.end()) {
++        PulseHistory::Entry* best = nullptr;
++        float bestDistance = 8.0f * 8.0f;
++        bool any = false;
++        for (auto& entry : e->second) {
++          if (entry.used) continue;
++          any = true;
++          const Vector4& a = m_last.data[entry.data + vs->world + 3];
++          const Vector4& b = now[vs->world + 3];
++          float d = (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z);
++          if (d < bestDistance) { best = &entry; bestDistance = d; }
++        }
++        if (best) {
++          best->used = true;
++          last = &m_last.data[best->data];
++        } else if (any) {
++          m_jumped++;
++        }
++      }
++    }
++
++    (last ? m_matched : m_unmatched)++;
++
++    m_vsData.resize(512u);
++    std::memcpy(&m_vsData[0], now, count * sizeof(Vector4));
++    std::memcpy(&m_vsData[count], last && !m_set.cameraOnly ? last : now, count * sizeof(Vector4));
++
++    if ((!last || m_set.cameraOnly) && !m_cut) {
++      // New object, or one that jumped: only the camera has moved
++      Mat wvp = Mul(Load(&now[vs->world]), m_last.viewProj);
++      auto out = reinterpret_cast<float*>(&m_vsData[count + vs->wvp]);
++      for (uint32_t i = 0; i < 16; i++) out[i] = float(wvp[i]);
++    }
++
++    m_savedVs = state.vertexShader.ptr();
++    m_savedPs = state.pixelShader.ptr();
++
++    m_busy = true;
++    m_device->SetVertexShader(vs->motionVs.ptr());
++    m_device->SetPixelShader(ps->motionPs.ptr());
++    m_busy = false;
++
++    m_vsConstants = m_vsData.data();
++    m_device->m_consts[uint32_t(D3D9ShaderType::VertexShader)].dirty = true;
++    return true;
++  }
++
++
++  void D3D9Pulse::BeginDraw(const PulseDraw& draw) {
++    if (unlikely(m_rec != nullptr))
++      Record(draw);
++
++    m_draw++;
++
++    auto& state = m_device->m_state;
++    auto vs = Find(state.vertexShader.ptr());
++    auto rt = state.renderTargets[0].ptr();
++    bool scene = false;
++
++    if (vs && (vs->kind == PulseVsKind::Scene || vs->kind == PulseVsKind::Effect) && !m_sceneDone && rt && state.depthStencil != nullptr) {
++      auto desc = rt->GetCommonTexture()->Desc();
++      scene = desc->Width == m_screenW && desc->Height == m_screenH;
++
++      if (scene && EnumerateFormat(D3DFMT_R32F) == desc->Format && vs->kind == PulseVsKind::Scene && vs->world >= 0 && vs->wvp >= 0) {
++        if (!m_prePass) {
++          StartPrePass(vs);
++          m_depth = rt;
++        }
++
++        if (m_set.motion && draw.type == 'I' && EnsureTargets(desc->Width, desc->Height)) {
++          if (!m_bound1) {
++            SetTarget1(m_objectRt.ptr());
++            if (!m_objectCleared) {
++              m_device->ColorFill(m_objectRt.ptr(), nullptr, 0u);
++              m_objectCleared = true;
++            }
++          }
++          BeginMotionDraw(draw, vs);
++        }
++      } else if (scene) {
++        m_scene = rt;
++      }
++
++      scene &= m_prePass;
++    }
++
++    SetAdjust(scene ? std::array<float, 4> { m_jitterX, m_jitterY, 0.0f, 0.0f } : std::array<float, 4> { });
++  }
++
++
++  void D3D9Pulse::EndDraw() {
++    if (!m_vsConstants)
++      return;
++
++    m_vsConstants = nullptr;
++    m_busy = true;
++    m_device->SetVertexShader(m_savedVs.ptr());
++    m_device->SetPixelShader(m_savedPs.ptr());
++    m_busy = false;
++    m_savedVs = nullptr;
++    m_savedPs = nullptr;
++    m_device->m_consts[uint32_t(D3D9ShaderType::VertexShader)].dirty = true;
++  }
++
++
++  void D3D9Pulse::FinishMotion() {
++    if (!m_objectCleared || m_depth == nullptr)
++      return;
++
++    struct {
++      float reproject[16];
++      float size[2], jitter[2];
++      uint32_t view, reset;
++      float viewScale, pad;
++    } args = { };
++
++    Mat inverse;
++    args.reset = m_cut || !Invert(m_now.viewProj, inverse);
++
++    if (!args.reset) {
++      Mat r = Mul(inverse, m_last.viewProj);
++      for (uint32_t i = 0; i < 16; i++) args.reproject[i] = float(r[i]);
++    }
++
++    args.size[0] = float(m_screenW); args.size[1] = float(m_screenH);
++    args.jitter[0] = m_jitterX; args.jitter[1] = m_jitterY;
++    args.view = m_set.view; args.viewScale = m_set.viewScale;
++
++    auto view = [] (D3D9CommonTexture* tex, bool storage) {
++      const auto& image = tex->GetImage();
++      DxvkImageViewKey key = { };
++      key.viewType = VK_IMAGE_VIEW_TYPE_2D;
++      key.format = image->info().format;
++      key.usage = storage ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
++      key.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
++      key.mipIndex = 0u; key.mipCount = 1u; key.layerIndex = 0u; key.layerCount = 1u;
++      return image->createView(key);
++    };
++
++    auto texture = [] (IDirect3DTexture9* tex) { return static_cast<D3D9Texture2D*>(tex)->GetCommonTexture(); };
++
++    m_device->EmitCs([
++      cArgs = args, cShader = m_motionCs,
++      cDepth = view(m_depth->GetCommonTexture(), false), cObject = view(texture(m_objectTex.ptr()), false),
++      cMotion = view(texture(m_motionTex.ptr()), true), cView = view(texture(m_viewTex.ptr()), true)
++    ] (DxvkContext* ctx) mutable {
++      constexpr auto stage = VK_SHADER_STAGE_COMPUTE_BIT;
++      uint32_t w = uint32_t(cArgs.size[0]), h = uint32_t(cArgs.size[1]);
++      ctx->bindShader<stage>(Rc<DxvkShader>(cShader));
++      ctx->bindResourceImageView(stage, 64u, std::move(cDepth));
++      ctx->bindResourceImageView(stage, 65u, std::move(cObject));
++      ctx->bindResourceImageView(stage, 66u, std::move(cMotion));
++      ctx->bindResourceImageView(stage, 67u, std::move(cView));
++      ctx->pushData(stage, 0u, sizeof(cArgs), &cArgs);
++      ctx->dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
++      for (uint32_t i = 0; i < 4u; i++)
++        ctx->bindResourceImageView(stage, 64u + i, nullptr);
++    });
++
++    // The dispatch used the same memory as the graphics shaders' push data
++    m_device->m_dirty.set(D3D9DeviceDirtyFlag::PushDataShared, D3D9DeviceDirtyFlag::PushDataVs,
++      D3D9DeviceDirtyFlag::PushDataFfvs, D3D9DeviceDirtyFlag::PushDataFfps);
++    m_adjust = { -1.0f, 0.0f, 0.0f, 0.0f };
++  }
++
++
++  void D3D9Pulse::Dump(const char* name, IDirect3DSurface9* pSurface) {
++    D3DSURFACE_DESC desc;
++    pSurface->GetDesc(&desc);
++
++    Com<IDirect3DSurface9> copy;
++    D3DLOCKED_RECT rect;
++    HRESULT hr = m_device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy, nullptr);
++    if (SUCCEEDED(hr)) hr = m_device->GetRenderTargetData(pSurface, copy.ptr());
++    if (SUCCEEDED(hr)) hr = copy->LockRect(&rect, nullptr, D3DLOCK_READONLY);
++    if (FAILED(hr)) { Logger::err(str::format("Pulse: dump of ", name, " failed: ", hr)); return; }
++
++    char path[64];
++    std::snprintf(path, sizeof(path), "pulse_d%u_%s_%ux%u_%u.raw", m_dumpIndex, name, desc.Width, desc.Height, uint32_t(desc.Format));
++    if (FILE* f = std::fopen(path, "wb")) {
++      uint32_t bytes = desc.Width * (desc.Format == D3DFMT_A16B16G16R16F ? 8u : 4u);
++      for (uint32_t y = 0; y < desc.Height; y++)
++        std::fwrite(reinterpret_cast<const char*>(rect.pBits) + y * rect.Pitch, 1, bytes, f);
++      std::fclose(f);
++    }
++    copy->UnlockRect();
++  }
++
++
++  void D3D9Pulse::OnClear(DWORD flags, D3DCOLOR color, float z) {
++    if (unlikely(m_rec != nullptr)) {
++      std::fprintf(m_rec, "C %u %u rt=%s ds=%s flags=%lx color=%lx z=%g\n", m_frame, m_draw,
++        Describe(m_device->m_state.renderTargets[0].ptr()).c_str(), Describe(m_device->m_state.depthStencil.ptr()).c_str(), flags, color, z);
++    }
++  }
++
++
++  void D3D9Pulse::OnStretchRect(IDirect3DSurface9* pSrc, IDirect3DSurface9* pDst) {
++    if (unlikely(m_rec != nullptr)) {
++      std::fprintf(m_rec, "R %u %u src=%s dst=%s\n", m_frame, m_draw,
++        Describe(pSrc).c_str(), Describe(pDst).c_str());
++    }
++
++    // The game copies the finished 3D picture before its post-processing
++    if (m_busy || !m_prePass || m_sceneDone || m_scene == nullptr || pSrc != m_scene.ptr())
++      return;
++
++    m_sceneDone = true;
++
++    if (m_set.motion)
++      FinishMotion();
++
++    if (m_dumpLeft && (!m_set.cutDump || m_dumpIndex || m_cut)) {
++      m_busy = true;
++      Dump("color", m_scene.ptr());
++      Dump("depth", m_depth.ptr());
++      if (m_objectCleared) {
++        Com<IDirect3DSurface9> motion;
++        m_motionTex->GetSurfaceLevel(0, &motion);
++        Dump("object", m_objectRt.ptr());
++        Dump("motion", motion.ptr());
++      }
++      m_busy = false;
++
++      if (FILE* f = std::fopen("pulse_dump.txt", m_dumpIndex ? "a" : "w")) {
++        std::fprintf(f, "{\"i\":%u,\"frame\":%u,\"jitter\":[%.9g,%.9g],\"cut\":%d,\"moved\":%.6g,\"turned\":%.6g,\"matched\":%u,\"unmatched\":%u,\"jumped\":%u,\"view\":[",
++          m_dumpIndex, m_frame, m_jitterX, m_jitterY, int(m_cut), m_moved, m_turned, m_matched, m_unmatched, m_jumped);
++        for (uint32_t i = 0; i < 16; i++) std::fprintf(f, "%s%.12g", i ? "," : "", m_now.view[i]);
++        std::fprintf(f, "],\"viewProj\":[");
++        for (uint32_t i = 0; i < 16; i++) std::fprintf(f, "%s%.12g", i ? "," : "", m_now.viewProj[i]);
++        std::fprintf(f, "]}\n");
++        std::fclose(f);
++      }
++
++      m_dumpIndex++;
++      if (!--m_dumpLeft)
++        std::rename("pulse_dump.txt", "pulse_dump_done.txt");
++    }
++  }
++
++
++  void D3D9Pulse::OnPresent(IDirect3DSwapChain9* pChain) {
++    if (m_set.view && m_sceneDone && m_objectCleared) {
++      Com<IDirect3DSurface9> back;
++      if (SUCCEEDED(pChain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &back))) {
++        m_busy = true;
++        m_device->StretchRect(m_viewRt.ptr(), nullptr, back.ptr(), nullptr, D3DTEXF_NONE);
++        m_busy = false;
++      }
++    }
++
++    D3DPRESENT_PARAMETERS params;
++    if (SUCCEEDED(pChain->GetPresentParameters(&params))) {
++      m_screenW = params.BackBufferWidth;
++      m_screenH = params.BackBufferHeight;
++    }
++
++    if (m_rec) {
++      std::fprintf(m_rec, "P %u %u\n", m_frame, m_draw);
++
++      if (!--m_recLeft) {
++        std::fclose(m_rec);
++        m_rec = nullptr;
++        std::remove("pulse.rec");
++        std::rename("pulse_rec.tmp", "pulse_rec.txt");
++      }
++    } else if (!(m_frame % 16u)) {
++      // The file holds the number of frames to record
++      if (FILE* f = std::fopen("pulse.rec", "r")) {
++        if (std::fscanf(f, "%u", &m_recLeft) != 1 || !m_recLeft)
++          m_recLeft = 2u;
++        std::fclose(f);
++        m_dumped.clear();
++        m_rec = std::fopen("pulse_rec.tmp", "w");
++      }
++    }
++
++    if (unlikely(m_set.log)) {
++      if (!m_log && (m_log = std::fopen("pulse_log.csv", "w")))
++        std::fprintf(m_log, "frame,ms,scene,cut,moved,turned,matched,unmatched,jumped\n");
++      if (m_log)
++        std::fprintf(m_log, "%u,%.3f,%d,%d,%.5g,%.5g,%u,%u,%u\n", m_frame,
++          std::chrono::duration<double, std::milli>(dxvk::high_resolution_clock::now().time_since_epoch()).count(),
++          int(m_sceneDone), int(m_prePass && m_cut), m_moved, m_turned, m_matched, m_unmatched, m_jumped);
++    } else if (unlikely(m_log != nullptr)) {
++      std::fclose(m_log);
++      m_log = nullptr;
++    }
++
++    if (!(m_frame % 16u)) {
++      ReadSettings();
++
++      if (FILE* f = m_dumpLeft ? nullptr : std::fopen("pulse.dump", "r")) {
++        if (std::fscanf(f, "%u", &m_dumpLeft) != 1) m_dumpLeft = 2u;
++        std::fclose(f);
++        std::remove("pulse.dump");
++        m_dumpIndex = 0u;
++      }
++    }
++
++    auto now = dxvk::high_resolution_clock::now();
++    // The game runs up to two frames ahead, so a slow frame shows up in later ones
++    m_frameTimes[m_frame % m_frameTimes.size()] = std::clamp(std::chrono::duration<double>(now - m_presentTime).count(), 0.0, 0.1);
++    m_frameTime = *std::max_element(m_frameTimes.begin(), m_frameTimes.end());
++    m_presentTime = now;
++
++    // Get ready for the next frame
++    std::swap(m_now, m_last);
++    m_now.data.clear();
++    m_now.draws.clear();
++    m_now.valid = false;
++
++    m_prePass = m_sceneDone = m_objectCleared = false;
++    m_matched = m_unmatched = m_jumped = 0u;
++    m_depth = nullptr;
++    m_scene = nullptr;
++
++    float x = m_set.fixedX, y = m_set.fixedY;   // pixels, y down
++
++    if (m_set.jitter) {
++      m_phase = m_phase % uint32_t(m_set.jitter) + 1u;
++      x += Halton(m_phase, 2u) - 0.5f;
++      y += Halton(m_phase, 3u) - 0.5f;
++    }
++
++    m_jitterX = m_screenW ?  2.0f * x / float(m_screenW) : 0.0f;
++    m_jitterY = m_screenH ? -2.0f * y / float(m_screenH) : 0.0f;
++
++    m_frame++;
++    m_draw = 0u;
++  }
++
++}
+diff --git a/src/d3d9/d3d9_pulse.h b/src/d3d9/d3d9_pulse.h
+new file mode 100644
+index 00000000..550edf3c
+--- /dev/null
++++ b/src/d3d9/d3d9_pulse.h
+@@ -0,0 +1,203 @@
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include "d3d9_include.h"
++#include "d3d9_format.h"
++
++#include "../dxvk/dxvk_shader.h"
++#include "../util/util_vector.h"
++
++namespace dxvk {
++
++  class D3D9DeviceEx;
++  class D3D9Surface;
++  class D3D9VertexShader;
++  class D3D9PixelShader;
++
++  /** What a vertex shader is for, as told by the names of its constants. */
++  enum class PulseVsKind : uint8_t {
++    Other     = 0,  // full-screen passes, HUD, menus, anything unknown
++    Scene     = 1,  // worldViewProjMatrix or depthOffSetWVPMatrix
++    PrePass   = 2,  // worldViewMatrix with viewProjectionMatrix
++    Effect    = 3,  // s_viewProjectionMatrix
++    Shadow    = 4,  // worldViewProjectionMatrix
++  };
++
++  /** Register numbers found in a vertex shader's constant table; -1 when absent. */
++  struct PulseShaderInfo {
++    uint64_t    hash = 0u;
++    PulseVsKind kind = PulseVsKind::Other;
++    int16_t world = -1, worldView = -1, wvp = -1, viewProj = -1, viewIT = -1, joints = -1, decalWvp = -1;
++    int16_t jointCount = 0;
++    int16_t skinBool = -1, instanceBool = -1;
++    uint16_t floatEnd = 0u;     // one past the last float constant that is declared
++    std::string names;          // for the recorder only
++
++    // Versions that also give motion, made when first needed
++    bool        motionTried = false;
++    Com<D3D9VertexShader, false> motionVs;
++    Com<D3D9PixelShader, false>  motionPs;
++  };
++
++  struct PulseDraw {
++    char  type;                 // 'P', 'I' indexed, 'U' user memory, 'V' indexed user memory
++    D3DPRIMITIVETYPE prim;
++    INT   baseVertex;
++    UINT  minVertex, vertexCount, start, primCount;
++  };
++
++  /** Settings; read from pulse.cfg now and then so that tests can change them live. */
++  struct PulseSettings {
++    int   jitter = 0;           // number of sub-pixel positions, 0 for none
++    int   motion = 0;           // write motion vectors
++    int   view   = 0;           // show the motion vectors on screen
++    float viewScale = 0.05f;    // brightness per pixel of motion
++    int   cameraOnly = 0;       // ignore objects' own movement (tests)
++    float fixedX = 0.0f, fixedY = 0.0f;   // constant offset in pixels (tests)
++    int   log = 0;              // one line per frame in pulse_log.csv
++    int   cutDump = 0;          // start dumps at the next camera cut
++  };
++
++  /** Everything that identifies the same piece of geometry in two frames. */
++  struct PulseDrawKey {
++    uint64_t vs; const void* vb; const void* ib;
++    uint32_t vbOffset; int32_t baseVertex; uint32_t start, count, bools;
++
++    bool operator == (const PulseDrawKey& o) const {
++      return vs == o.vs && vb == o.vb && ib == o.ib && vbOffset == o.vbOffset
++          && baseVertex == o.baseVertex && start == o.start && count == o.count && bools == o.bools;
++    }
++  };
++
++  struct PulseDrawKeyHash {
++    size_t operator () (const PulseDrawKey& k) const {
++      uint64_t h = k.vs;
++      for (uint64_t v : { uint64_t(uintptr_t(k.vb)), uint64_t(uintptr_t(k.ib)), uint64_t(k.vbOffset), uint64_t(uint32_t(k.baseVertex)), uint64_t(k.start), uint64_t(k.count), uint64_t(k.bools) })
++        h = (h ^ v) * 0x9e3779b97f4a7c15ull, h ^= h >> 29u;
++      return size_t(h);
++    }
++  };
++
++  /** Constants of the pre-pass draws of one frame. */
++  struct PulseHistory {
++    struct Entry { uint32_t data; bool used; };
++    std::vector<Vector4> data;
++    std::unordered_map<PulseDrawKey, std::vector<Entry>, PulseDrawKeyHash> draws;
++    std::array<double, 16> view = { }, viewProj = { };
++    bool valid = false;
++  };
++
++  /**
++   * \brief Scene tracking for one game
++   *
++   * Exists only when the option d3d9.pulse is set.
++   */
++  class D3D9Pulse {
++
++  public:
++
++    D3D9Pulse(D3D9DeviceEx* pDevice);
++    ~D3D9Pulse();
++
++    void OnShader(const void* pShader, bool isVertex, const DWORD* pCode, size_t size);
++
++    void BeginDraw(const PulseDraw& draw);
++    void EndDraw();
++
++    void OnClear(DWORD flags, D3DCOLOR color, float z);
++    void OnStretchRect(IDirect3DSurface9* pSrc, IDirect3DSurface9* pDst);
++    void OnPresent(IDirect3DSwapChain9* pChain);
++    void OnSetRenderTarget(DWORD index);
++    void OnReset();
++
++    /** Float constants to use in place of the application's, or null. */
++    const Vector4* VsConstants() const { return m_vsConstants; }
++
++    const PulseShaderInfo* Info(const void* pShader) const {
++      auto e = m_shaders.find(pShader);
++      return e == m_shaders.end() ? nullptr : &e->second;
++    }
++
++  private:
++
++    D3D9DeviceEx*                                    m_device;
++    std::unordered_map<const void*, PulseShaderInfo> m_shaders;
++
++    uint32_t    m_frame = 0u;
++    uint32_t    m_draw  = 0u;
++
++    // Recorder
++    FILE*       m_rec = nullptr;
++    uint32_t    m_recLeft = 0u;
++    std::unordered_set<uint64_t> m_dumped;
++
++    // This frame
++    PulseSettings m_set;
++    FILE*       m_log = nullptr;
++    float       m_jitterX = 0.0f, m_jitterY = 0.0f;   // clip units
++    uint32_t    m_matched = 0u, m_unmatched = 0u, m_jumped = 0u;
++    uint32_t    m_screenW = 0u, m_screenH = 0u, m_phase = 0u;
++    std::array<float, 4> m_adjust = { };
++    bool        m_prePass = false, m_cut = true, m_busy = false, m_sceneDone = false, m_bound1 = false, m_objectCleared = false;
++    double      m_moved = 0.0, m_turned = 0.0, m_frameTime = 0.0;   // seconds
++    std::array<double, 3> m_frameTimes = { };
++    dxvk::high_resolution_clock::time_point m_presentTime = { };
++
++    // Motion
++    PulseHistory m_now, m_last;
++    std::vector<Vector4> m_vsData;
++    const Vector4*  m_vsConstants = nullptr;
++    Com<IDirect3DTexture9> m_objectTex, m_motionTex, m_viewTex;
++    Com<IDirect3DSurface9> m_objectRt, m_viewRt;
++    Com<D3D9Surface, false> m_depth, m_scene;
++    Rc<DxvkShader>  m_motionCs;
++    Com<D3D9VertexShader, false> m_savedVs;
++    Com<D3D9PixelShader, false>  m_savedPs;
++
++    // Dumps for numeric checks
++    uint32_t    m_dumpLeft = 0u, m_dumpIndex = 0u;
++
++    void ReadSettings();
++    bool EnsureTargets(uint32_t width, uint32_t height);
++    bool BeginMotionDraw(const PulseDraw& draw, PulseShaderInfo* vs);
++    void StartPrePass(const PulseShaderInfo* vs);
++    void SetTarget1(IDirect3DSurface9* pSurface);
++    void SetAdjust(const std::array<float, 4>& adjust);
++    HRESULT CreateStorageTexture(uint32_t w, uint32_t h, D3DFORMAT format, IDirect3DTexture9** ppTexture);
++    void FinishMotion();
++    void Dump(const char* name, IDirect3DSurface9* pSurface);
++
++    PulseShaderInfo* Find(const void* pShader) {
++      auto e = m_shaders.find(pShader);
++      return e == m_shaders.end() ? nullptr : &e->second;
++    }
++
++    void Record(const PulseDraw& draw);
++    void DumpShader(const void* pShader, bool isVertex);
++    std::string Describe(IDirect3DSurface9* pSurface) const;
++
++    static void ParseConstants(PulseShaderInfo& info, const DWORD* pCode, size_t size);
++
++  };
++
++  /** Runs a draw between BeginDraw and EndDraw. */
++  class PulseDrawScope {
++  public:
++    PulseDrawScope(D3D9Pulse* pPulse, const PulseDraw& draw) : m_pulse(pPulse) {
++      if (unlikely(m_pulse != nullptr)) m_pulse->BeginDraw(draw);
++    }
++    ~PulseDrawScope() {
++      if (unlikely(m_pulse != nullptr)) m_pulse->EndDraw();
++    }
++  private:
++    D3D9Pulse* m_pulse;
++  };
++
++}
+diff --git a/src/d3d9/d3d9_pulse_shader.cpp b/src/d3d9/d3d9_pulse_shader.cpp
+new file mode 100644
+index 00000000..68472505
+--- /dev/null
++++ b/src/d3d9/d3d9_pulse_shader.cpp
+@@ -0,0 +1,178 @@
++#include "d3d9_pulse_shader.h"
++
++#include <algorithm>
++#include <functional>
++
++namespace dxvk {
++
++  namespace {
++
++    enum : uint32_t {
++      RegTemp = 0u, RegInput = 1u, RegConst = 2u, RegOutput = 6u, RegColorOut = 8u,
++      OpMov = 1u, OpAdd = 2u, OpMul = 5u, OpRcp = 6u,
++      OpCall = 25u, OpCallNz = 26u, OpRet = 28u, OpLabel = 30u, OpDcl = 31u,
++      OpDefB = 47u, OpDefI = 48u, OpDef = 81u,
++      OpComment = 0xfffeu, OpEnd = 0xffffu,
++    };
++
++    uint32_t RegType(DWORD t) { return ((t >> 28u) & 0x7u) | ((t >> 8u) & 0x18u); }
++    uint32_t RegIndex(DWORD t) { return t & 0x7ffu; }
++    bool     IsRelative(DWORD t) { return t & (1u << 13u); }
++
++    DWORD SetReg(DWORD t, uint32_t type, uint32_t index) {
++      return (t & ~0x70001fffu) | ((type & 0x7u) << 28u) | ((type & 0x18u) << 8u) | index;
++    }
++
++    DWORD Dst(uint32_t type, uint32_t index, uint32_t mask = 0xfu) {
++      return SetReg(0x80000000u | (mask << 16u), type, index);
++    }
++
++    // Swizzle is given as four digits, x = 0 ... w = 3
++    DWORD Src(uint32_t type, uint32_t index, uint32_t x = 0u, uint32_t y = 1u, uint32_t z = 2u, uint32_t w = 3u, bool negate = false) {
++      return SetReg(0x80000000u | (x << 16u) | (y << 18u) | (z << 20u) | (w << 22u) | (negate ? 1u << 24u : 0u), type, index);
++    }
++
++    void Emit(std::vector<DWORD>& out, uint32_t op, std::initializer_list<DWORD> params) {
++      out.push_back(op | (uint32_t(params.size()) << 24u));
++      out.insert(out.end(), params);
++    }
++
++    void EmitTexcoordDcl(std::vector<DWORD>& out, uint32_t type, uint32_t reg, uint32_t index) {
++      Emit(out, OpDcl, { 0x80000000u | 5u | (index << 16u), Dst(type, reg) });
++    }
++
++    struct Instruction { size_t at; uint32_t op; uint32_t params; };
++
++    struct Layout {
++      std::vector<Instruction> prologue, body;
++      std::vector<bool> defined = std::vector<bool>(2048, false);
++      uint32_t temps = 0u, inputs = 0u, outputs = 0u, consts = 0u;
++      int32_t  position = -1;
++      bool     ok = false;
++    };
++
++    Layout Analyze(const DWORD* code, size_t dwords, uint32_t version) {
++      Layout l;
++
++      if (dwords < 3u || code[0] != version)
++        return l;
++
++      for (size_t i = 1u; i < dwords; ) {
++        uint32_t op = code[i] & 0xffffu;
++
++        if (op == OpEnd) { l.ok = true; break; }
++        if (op == OpComment) { i += 1u + ((code[i] >> 16u) & 0x7fffu); continue; }
++
++        uint32_t params = (code[i] >> 24u) & 0xfu;
++
++        if (i + params >= dwords || op == OpCall || op == OpCallNz || op == OpRet || op == OpLabel)
++          return l;
++
++        bool isDef = op == OpDef || op == OpDefI || op == OpDefB;
++        (isDef || op == OpDcl ? l.prologue : l.body).push_back({ i, op, params });
++
++        if (op == OpDef)
++          l.defined[RegIndex(code[i + 1u])] = true;
++
++        for (uint32_t p = isDef ? params : (op == OpDcl ? 1u : 0u); p < params; p++) {
++          DWORD t = code[i + 1u + p];
++
++          switch (RegType(t)) {
++            case RegTemp:   l.temps   = std::max(l.temps,   RegIndex(t) + 1u); break;
++            case RegInput:  l.inputs  = std::max(l.inputs,  RegIndex(t) + 1u); break;
++            case RegConst:  l.consts  = std::max(l.consts,  RegIndex(t) + 1u); break;
++            case RegOutput:
++              l.outputs = std::max(l.outputs, RegIndex(t) + 1u);
++              if (IsRelative(t)) return l;
++              if (op == OpDcl && (code[i + 1u] & 0x1fu) == 0u && !((code[i + 1u] >> 16u) & 0xfu))
++                l.position = RegIndex(t);
++              break;
++            default: break;
++          }
++        }
++
++        if (op == OpDef)
++          l.consts = std::max(l.consts, RegIndex(code[i + 1u]) + 1u);
++
++        i += 1u + params;
++      }
++
++      return l;
++    }
++
++    void Copy(std::vector<DWORD>& out, const DWORD* code, const std::vector<Instruction>& list, const std::function<DWORD (DWORD)>& map) {
++      for (const auto& e : list) {
++        out.push_back(code[e.at]);
++        for (uint32_t p = 0u; p < e.params; p++)
++          out.push_back(map ? map(code[e.at + 1u + p]) : code[e.at + 1u + p]);
++      }
++    }
++
++  }
++
++
++  std::vector<DWORD> PulseAddPreviousPosition(const DWORD* pCode, size_t dwords, uint32_t previousOffset) {
++    Layout l = Analyze(pCode, dwords, 0xfffe0300u);
++
++    if (!l.ok || l.position < 0 || l.outputs + 2u > 12u || l.temps + 3u > 32u)
++      return { };
++
++    uint32_t previous = l.temps, sink = l.temps + 1u, current = l.temps + 2u;
++    uint32_t outCurrent = l.outputs, outPrevious = l.outputs + 1u;
++
++    std::vector<DWORD> out = { pCode[0] };
++    Copy(out, pCode, l.prologue, nullptr);
++    EmitTexcoordDcl(out, RegOutput, outCurrent, 14u);
++    EmitTexcoordDcl(out, RegOutput, outPrevious, 15u);
++
++    Copy(out, pCode, l.body, [&] (DWORD t) -> DWORD {
++      // All parameter tokens have the top bit set; there are no immediates in the body
++      if (RegType(t) == RegConst && (IsRelative(t) || !l.defined[RegIndex(t)]))
++        return SetReg(t, RegConst, RegIndex(t) + previousOffset) | (t & (1u << 13u));
++      if (RegType(t) == RegOutput)
++        return SetReg(t, RegTemp, RegIndex(t) == uint32_t(l.position) ? previous : sink);
++      return t;
++    });
++
++    Copy(out, pCode, l.body, [&] (DWORD t) -> DWORD {
++      return RegType(t) == RegOutput && RegIndex(t) == uint32_t(l.position) ? SetReg(t, RegTemp, current) : t;
++    });
++
++    Emit(out, OpMov, { Dst(RegOutput, l.position), Src(RegTemp, current) });
++    Emit(out, OpMov, { Dst(RegOutput, outCurrent), Src(RegTemp, current) });
++    Emit(out, OpMov, { Dst(RegOutput, outPrevious), Src(RegTemp, previous) });
++    out.push_back(OpEnd);
++    return out;
++  }
++
++
++  std::vector<DWORD> PulseAddMotionOutput(const DWORD* pCode, size_t dwords) {
++    Layout l = Analyze(pCode, dwords, 0xffff0300u);
++
++    if (!l.ok || l.inputs + 2u > 10u || l.temps + 1u > 32u || l.consts >= 224u)
++      return { };
++
++    uint32_t current = l.inputs, previous = l.inputs + 1u, r = l.temps, c = l.consts;
++
++    std::vector<DWORD> out = { pCode[0] };
++    // From clip space to texture coordinates: half the size, y pointing down
++    Emit(out, OpDef, { Dst(RegConst, c), 0x3f000000u, 0xbf000000u, 0x3f800000u, 0u });
++    Copy(out, pCode, l.prologue, nullptr);
++    EmitTexcoordDcl(out, RegInput, current, 14u);
++    EmitTexcoordDcl(out, RegInput, previous, 15u);
++    Copy(out, pCode, l.body, nullptr);
++
++    Emit(out, OpRcp, { Dst(RegTemp, r, 0x4u), Src(RegInput, current, 3u, 3u, 3u, 3u) });
++    Emit(out, OpMul, { Dst(RegTemp, r, 0x3u), Src(RegInput, current), Src(RegTemp, r, 2u, 2u, 2u, 2u) });
++    Emit(out, OpRcp, { Dst(RegTemp, r, 0x8u), Src(RegInput, previous, 3u, 3u, 3u, 3u) });
++    Emit(out, OpMul, { Dst(RegTemp, r, 0xcu), Src(RegInput, previous, 0u, 0u, 0u, 1u), Src(RegTemp, r, 3u, 3u, 3u, 3u) });
++    Emit(out, OpAdd, { Dst(RegTemp, r, 0x3u), Src(RegTemp, r, 2u, 3u, 2u, 3u), Src(RegTemp, r, 0u, 1u, 0u, 1u, true) });
++    Emit(out, OpMul, { Dst(RegTemp, r, 0x3u), Src(RegTemp, r), Src(RegConst, c, 0u, 1u, 0u, 1u) });
++    Emit(out, OpMov, { Dst(RegTemp, r, 0x4u), Src(RegConst, c) });
++    Emit(out, OpMov, { Dst(RegTemp, r, 0x8u), Src(RegInput, previous) });
++    Emit(out, OpMov, { Dst(RegColorOut, 1u), Src(RegTemp, r) });
++    out.push_back(OpEnd);
++    return out;
++  }
++
++}
+diff --git a/src/d3d9/d3d9_pulse_shader.h b/src/d3d9/d3d9_pulse_shader.h
+new file mode 100644
+index 00000000..2e8e26aa
+--- /dev/null
++++ b/src/d3d9/d3d9_pulse_shader.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include <cstdint>
++#include <vector>
++
++#include "d3d9_include.h"
++
++namespace dxvk {
++
++  /**
++   * \brief Adds a second run of a vertex shader with last frame's constants
++   *
++   * Float constant n is read as n + previousOffset in the second run. The new shader
++   * hands over this frame's and last frame's clip position as TEXCOORD14 and 15.
++   * \returns The new shader, or nothing if the shader has a shape that is not handled
++   */
++  std::vector<DWORD> PulseAddPreviousPosition(const DWORD* pCode, size_t dwords, uint32_t previousOffset);
++
++  /**
++   * \brief Adds a second output with screen motion to a pixel shader
++   *
++   * oC1 = (motion in texture coordinates, 1, last frame's clip w)
++   */
++  std::vector<DWORD> PulseAddMotionOutput(const DWORD* pCode, size_t dwords);
++
++}
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index eee5a6df..1acd8302 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -125,6 +125,9 @@ namespace dxvk {
+     if (m_backBuffers.empty())
+       return D3D_OK;
+ 
++    if (unlikely(m_parent->m_pulse != nullptr))
++      m_parent->m_pulse->OnPresent(this);
++
+     uint32_t presentInterval = m_presentParams.PresentationInterval;
+ 
+     // This is not true directly in d3d9 to to timing differences that don't matter for us.
+diff --git a/src/d3d9/meson.build b/src/d3d9/meson.build
+index f5c4eaee..c1fd04b6 100644
+--- a/src/d3d9/meson.build
++++ b/src/d3d9/meson.build
+@@ -8,6 +8,7 @@ d3d9_shaders = files([
+   'shaders/d3d9_convert_w11v11u10.comp',
+   'shaders/d3d9_convert_nv12.comp',
+   'shaders/d3d9_convert_yv12.comp',
++  'shaders/d3d9_pulse_motion.comp',
+   'shaders/d3d9_fixed_function_vert.vert',
+   'shaders/d3d9_fixed_function_frag.frag',
+   'shaders/d3d9_fixed_function_frag_sample.frag',
+@@ -48,6 +49,8 @@ d3d9_src = [
+   'd3d9_window.cpp',
+   'd3d9_interop.cpp',
+   'd3d9_shared_sync.cpp',
++  'd3d9_pulse.cpp',
++  'd3d9_pulse_shader.cpp',
+   'd3d9_on_12.cpp',
+   'd3d9_bridge.cpp',
+   'd3d9_shader_analysis.cpp',
+diff --git a/src/d3d9/shaders/d3d9_pulse_motion.comp b/src/d3d9/shaders/d3d9_pulse_motion.comp
+new file mode 100644
+index 00000000..12380bbb
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_pulse_motion.comp
+@@ -0,0 +1,55 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++
++// Fills in the motion of everything the pre-pass did not write: it moves with the camera only.
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 0) uniform texture2D depthImage;
++layout(set = 0, binding = 1) uniform texture2D objectMotion;
++layout(set = 0, binding = 2, rg16f) writeonly uniform image2D motionOut;
++layout(set = 0, binding = 3, rgba8) writeonly uniform image2D viewOut;
++
++layout(push_constant) uniform info_t {
++  // Row vectors: previous clip = current clip * reproject
++  vec4 reproject[4];
++  vec2 size;
++  vec2 jitter;      // clip units, added to this frame's picture
++  uint view;        // 1: also write a coloured picture of the motion
++  uint reset;       // no usable last frame
++  float viewScale;
++} info;
++
++void main() {
++  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(p, ivec2(info.size))))
++    return;
++
++  vec4 object = texelFetch(objectMotion, p, 0);
++  vec2 motion = vec2(0.0);
++  bool isObject = object.z > 0.5 && object.w > 0.0;
++
++  if (info.reset == 0u) {
++    if (isObject) {
++      motion = object.xy * info.size;
++    } else {
++      float depth = texelFetch(depthImage, p, 0).r;
++      vec2 now = ((vec2(p) + 0.5) / info.size * 2.0 - 1.0) * vec2(1.0, -1.0) - info.jitter;
++      vec4 clip = now.x * info.reproject[0] + now.y * info.reproject[1] + depth * info.reproject[2] + info.reproject[3];
++      if (clip.w != 0.0)
++        motion = (clip.xy / clip.w - now) * vec2(0.5, -0.5) * info.size;
++    }
++  }
++
++  // Pixels, from where a point is now to where it was
++  imageStore(motionOut, p, vec4(motion, 0.0, 0.0));
++
++  if (info.view != 0u) {
++    float strength = clamp(length(motion) * info.viewScale, 0.0, 1.0);
++    float angle = atan(motion.y, motion.x);
++    vec3 hue = clamp(abs(fract(angle / 6.2831853 + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
++    vec3 color = hue * sqrt(strength);
++    if (!isObject)
++      color = color * 0.5 + 0.15;
++    imageStore(viewOut, p, vec4(color, 1.0));
++  }
++}
+-- 
+2.56.1
+

@@ -10,7 +10,7 @@ game files, and nothing here changes the game's executable on disk or its Steam 
 |---|---|
 | HUD kept inside the centred 16:9 area on ultrawide | working in the field and in battle; menus not yet |
 | True HDR | in development |
-| DLAA | works in a stand-alone test ([`experiments/dlss-helper`](experiments/dlss-helper)), not in the game yet |
+| DLAA | works in a stand-alone test ([`experiments/dlss-helper`](experiments/dlss-helper)); the game now supplies the inputs it needs (jitter, depth, motion vectors: [`dxvk`](dxvk)), not joined up yet |
 | Frame generation | works in the same test, not in the game yet |
 | Stereo 3D | first proof, in development |
 | Ambient occlusion, soft shadows | planned |
@@ -48,5 +48,6 @@ CenterHud=On
 
 ## Licence
 
-GPL-3.0, as NovaFix. Final Fantasy XIII belongs to Square Enix; this project isn't
+GPL-3.0, as NovaFix. The patches in `dxvk/` change [DXVK](https://github.com/doitsujin/dxvk),
+which is under the zlib/libpng licence; the changed parts stay under it. Final Fantasy XIII belongs to Square Enix; this project isn't
 affiliated with them.

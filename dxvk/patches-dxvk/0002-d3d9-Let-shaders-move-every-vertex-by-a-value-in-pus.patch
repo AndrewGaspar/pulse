@@ -1,0 +1,177 @@
+From bdc6f8bc7660d0dabe2ca198c4ec27cf511dec76 Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:22:23 -0700
+Subject: [PATCH 2/3] [d3d9] Let shaders move every vertex by a value in push
+ data
+
+clip.xy += adjust.xy * clip.w + adjust.zw at the point where a vertex
+shader writes its position. This is enough for sub-pixel camera jitter
+(adjust.xy) and for the per-eye shift of stereo (both parts).
+
+Off by default: shaders and their cache keys are then the same as before.
+Internal textures can also ask for storage use without being shared.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_common_texture.cpp |  5 +++
+ src/d3d9/d3d9_device.cpp         |  3 +-
+ src/d3d9/d3d9_shader.cpp         | 59 ++++++++++++++++++++++++++++++++
+ src/d3d9/d3d9_shader.h           |  5 ++-
+ src/d3d9/d3d9_state.h            |  9 +++++
+ 5 files changed, 79 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d9/d3d9_common_texture.cpp b/src/d3d9/d3d9_common_texture.cpp
+index 70187268..6c44e1eb 100644
+--- a/src/d3d9/d3d9_common_texture.cpp
++++ b/src/d3d9/d3d9_common_texture.cpp
+@@ -459,6 +459,11 @@ namespace dxvk {
+       // TODO: validate metadata?
+     }
+ 
++    if (!pSharedHandle && (m_desc.ImageUsage & VK_IMAGE_USAGE_STORAGE_BIT)) {
++      imageInfo.stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++      imageInfo.access |= VK_ACCESS_SHADER_WRITE_BIT;
++    }
++
+     if (m_mapping.ConversionFormatInfo.FormatType != D3D9ConversionFormat_None) {
+       imageInfo.usage  |= VK_IMAGE_USAGE_STORAGE_BIT;
+       imageInfo.stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 077042f1..a6259af7 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -8013,7 +8013,8 @@ namespace dxvk {
+ 
+     auto hasher = dxbc_spv::util::md5::Hasher();
+     hasher.update(pShaderBytecode, bytecodeLength);
+-    hasher.update(&m_shaderOptions, sizeof(m_shaderOptions));
++    // Same keys as an unmodified build when nothing is added
++    hasher.update(&m_shaderOptions, m_shaderOptions.adjustPosition ? 4u : 3u);
+     auto digest = hasher.finalize();
+ 
+     VkShaderStageFlagBits vkShaderStage = ShaderType == D3D9ShaderType::PixelShader ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+diff --git a/src/d3d9/d3d9_shader.cpp b/src/d3d9/d3d9_shader.cpp
+index e0f77eb4..610b3cb6 100644
+--- a/src/d3d9/d3d9_shader.cpp
++++ b/src/d3d9/d3d9_shader.cpp
+@@ -31,6 +31,9 @@ namespace dxvk {
+       if (m_shaderStage == ir::ShaderStage::eVertex)
+         setupVsPushData();
+ 
++      if (m_shaderStage == ir::ShaderStage::eVertex && m_options.adjustPosition)
++        adjustPosition();
++
+       setupStaticCbv();
+       setupDynamicCbv();
+ 
+@@ -253,6 +256,12 @@ namespace dxvk {
+         .addStructMember(ir::ScalarType::eU16)      // Minimum point size
+         .addStructMember(ir::ScalarType::eU16);     // Maximum point size
+ 
++      if (m_options.adjustPosition) {
++        // Skip the fixed-function data, then four values for the position
++        for (uint32_t i = 0u; i < 7u; i++)
++          type.addStructMember(ir::ScalarType::eF32);
++      }
++
+       m_vsPushData = m_builder.add(ir::Op::DclPushData(type, m_entryPoint,
+         D3D9VsPushData::Offset, getPushDataStage(D3D9VsPushData::Stages)));
+ 
+@@ -263,6 +272,56 @@ namespace dxvk {
+       m_builder.add(ir::Op::DebugMemberName(m_vsPushData, 3u, "pointSizeMax"));
+     }
+ 
++    void adjustPosition() {
++      using namespace dxbc_spv;
++
++      // clip.xy += adjust.xy * clip.w + adjust.zw, right where the position is written
++      ir::SsaDef position = {};
++
++      for (auto iter = m_builder.getDeclarations().first;
++                iter != m_builder.getDeclarations().second; iter++) {
++        if (iter->getOpCode() == ir::OpCode::eDclOutputBuiltIn
++         && ir::BuiltIn(iter->getOperand(iter->getFirstLiteralOperandIndex())) == ir::BuiltIn::ePosition)
++          position = iter->getDef();
++      }
++
++      if (!position)
++        return;
++
++      std::array<ir::SsaDef, 4u> stores = {};
++      dxvk::small_vector<ir::SsaDef, 256u> uses;
++      m_builder.getUses(position, uses);
++
++      for (auto use : uses) {
++        const auto& op = m_builder.getOp(use);
++
++        if (op.getOpCode() == ir::OpCode::eOutputStore) {
++          const auto& index = m_builder.getOpForOperand(op, 1u);
++
++          if (index.isConstant())
++            stores.at(uint32_t(index.getOperand(0u))) = use;
++        }
++      }
++
++      if (!stores[0u] || !stores[1u] || !stores[3u])
++        return;
++
++      // w is loaded last, so do all of it before the store of w
++      auto ref = stores[3u];
++      auto w = ir::SsaDef(m_builder.getOp(ref).getOperand(2u));
++
++      for (uint32_t i = 0u; i < 2u; i++) {
++        auto value = ir::SsaDef(m_builder.getOp(stores[i]).getOperand(2u));
++        auto scale = m_builder.addBefore(ref, ir::Op::PushDataLoad(ir::ScalarType::eF32, m_vsPushData, m_builder.makeConstant(7u + i)));
++        auto offset = m_builder.addBefore(ref, ir::Op::PushDataLoad(ir::ScalarType::eF32, m_vsPushData, m_builder.makeConstant(9u + i)));
++        auto moved = m_builder.addBefore(ref, ir::Op::FMul(ir::ScalarType::eF32, scale, w));
++        moved = m_builder.addBefore(ref, ir::Op::FAdd(ir::ScalarType::eF32, moved, offset));
++        moved = m_builder.addBefore(ref, ir::Op::FAdd(ir::ScalarType::eF32, value, moved));
++        m_builder.addBefore(ref, ir::Op::OutputStore(position, m_builder.makeConstant(i), moved));
++        m_builder.remove(stores[i]);
++      }
++    }
++
+     void setupStaticCbv() {
+       using namespace dxbc_spv;
+ 
+diff --git a/src/d3d9/d3d9_shader.h b/src/d3d9/d3d9_shader.h
+index 8428df19..89b634c6 100644
+--- a/src/d3d9/d3d9_shader.h
++++ b/src/d3d9/d3d9_shader.h
+@@ -34,9 +34,12 @@ namespace dxvk {
+      * Works around a game bug in Halo CE where it gives cube textures to 2d/volume samplers
+      */
+     bool forceSamplerTypeSpecConstants;
++
++    /** Move every vertex by an amount given in push data */
++    bool adjustPosition = false;
+   };
+ 
+-  static_assert(sizeof(D3D9ShaderOptions) == 3u);
++  static_assert(sizeof(D3D9ShaderOptions) == 4u);
+ 
+   struct D3D9ShaderCreateInfo {
+     DxvkIrShaderCreateInfo irCreateInfo;
+diff --git a/src/d3d9/d3d9_state.h b/src/d3d9/d3d9_state.h
+index 02604273..ea403b06 100644
+--- a/src/d3d9/d3d9_state.h
++++ b/src/d3d9/d3d9_state.h
+@@ -70,6 +70,15 @@ namespace dxvk {
+     float pointScaleC = 0.0f;
+   };
+ 
++  /// Offset that is applied to every vertex position; see d3d9_pulse.h.
++  /// clip.xy += adjust.xy * clip.w + adjust.zw. Sits after the fixed-function data.
++  struct D3D9PulsePushData {
++    static constexpr VkShaderStageFlags Stages = VK_SHADER_STAGE_VERTEX_BIT;
++    static constexpr uint32_t           Offset = D3D9FfvsPushData::Offset + sizeof(D3D9FfvsPushData);
++
++    float adjust[4] = { };
++  };
++
+   /// Fixed-function pixel shader push data.
+   struct D3D9FfpsPushData {
+     static constexpr VkShaderStageFlags Stages = VK_SHADER_STAGE_FRAGMENT_BIT;
+-- 
+2.56.1
+
