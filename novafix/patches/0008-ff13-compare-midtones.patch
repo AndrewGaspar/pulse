@@ -1,0 +1,1091 @@
+diff --git a/README.md b/README.md
+index 64e512a..8b37a84 100644
+--- a/README.md
++++ b/README.md
+@@ -123,6 +123,8 @@ Set `HdrPeak` to what your display can show in a small area. `HdrPaperWhite` and
+ 
+ `HdrHudStars` (1 to 4, 2.5 by default) makes the earned stars on the battle results shine: that many times as bright as white in the HUD, but never above `HdrPeak`. `HdrHudAccents` does the same for the glow on the ATB gauge and is off at 1, the default. The rest of the HUD stays as it is
+ 
++`HdrMidTones` (1 to 1.5, off at 1) brightens the 3D picture between black and white. Black, white, everything above white and the HUD stay as they are
++
+ 
+ 
+ 
+diff --git a/src/d3d9/hdr/bytecode/highlight_composite.h b/src/d3d9/hdr/bytecode/highlight_composite.h
+index 24484fa..133123c 100644
+--- a/src/d3d9/hdr/bytecode/highlight_composite.h
++++ b/src/d3d9/hdr/bytecode/highlight_composite.h
+@@ -47,23 +47,25 @@ inline constexpr DWORD kHighlightComposite[] = {
+     0xa0000005, 0x03000005, 0x80010002, 0x80000002, 0x80550004, 0x03000002,
+     0x80010002, 0x80550002, 0x80000002, 0x03000005, 0x80010002, 0x80000004,
+     0x80000002, 0x03000002, 0x80010002, 0x80aa0002, 0x80000002, 0x03000002,
+-    0x80020002, 0x80ff0000, 0xa000000a, 0x03000005, 0x80020002, 0x80550002,
+-    0xa000000b, 0x02000001, 0x80120002, 0x80550002, 0x02000001, 0x80110004,
+-    0x81ff0001, 0x03000005, 0x80010004, 0x80000004, 0x80550002, 0x03000005,
+-    0x80020002, 0x80000004, 0x80550002, 0x03000005, 0x80010002, 0x80000002,
+-    0x80550002, 0x03000002, 0x80020002, 0x80ff0001, 0xa000000c, 0x02000001,
+-    0x80120002, 0x80550002, 0x03000002, 0x80080000, 0x80ff0000, 0xa000000d,
+-    0x03000005, 0x80080000, 0x80ff0000, 0xa000000e, 0x02000001, 0x80180000,
+-    0x80ff0000, 0x03000005, 0x80080000, 0x80550002, 0x80ff0000, 0x03000005,
+-    0x80080000, 0x80ff0002, 0x80ff0000, 0x03000002, 0x80080000, 0x80000002,
+-    0x80ff0000, 0x04000058, 0x80010002, 0x80ff0001, 0xa0000004, 0xa0000005,
+-    0x03000002, 0x80020002, 0x81ff0001, 0xa0000005, 0x04000058, 0x80020002,
+-    0x80550002, 0xa0000004, 0xa0000005, 0x0300000b, 0x80010002, 0x80000002,
+-    0x80550002, 0x04000058, 0x80010001, 0x81000002, 0x80ff0001, 0xa0000005,
+-    0x03000005, 0x80080000, 0x80ff0000, 0x80ff0003, 0x03000002, 0x80080000,
+-    0x80ff0000, 0xa0000005, 0x03000005, 0x80070000, 0x80240000, 0x80ff0000,
+-    0x02000001, 0x80080000, 0x80000001, 0x02000001, 0x800f0800, 0x80e40000,
+-    0x0000ffff,
++    0x80020002, 0x90000000, 0xa1ff0003, 0x04000058, 0x80020002, 0x80550002,
++    0xa0000004, 0xa0000005, 0x03000002, 0x80010004, 0x80ff0000, 0xa000000a,
++    0x03000005, 0x80010004, 0x80000004, 0xa000000b, 0x02000001, 0x80110004,
++    0x80000004, 0x02000001, 0x80120004, 0x81ff0001, 0x03000005, 0x80020004,
++    0x80550004, 0x80000004, 0x03000005, 0x80010004, 0x80550004, 0x80000004,
++    0x03000005, 0x80010002, 0x80000002, 0x80000004, 0x03000002, 0x80010004,
++    0x80ff0001, 0xa000000c, 0x02000001, 0x80110004, 0x80000004, 0x03000002,
++    0x80080000, 0x80ff0000, 0xa000000d, 0x03000005, 0x80080000, 0x80ff0000,
++    0xa000000e, 0x02000001, 0x80180000, 0x80ff0000, 0x03000005, 0x80080000,
++    0x80000004, 0x80ff0000, 0x03000005, 0x80080000, 0x80ff0002, 0x80ff0000,
++    0x03000002, 0x80080000, 0x80000002, 0x80ff0000, 0x04000058, 0x80080000,
++    0x81550002, 0x80ff0000, 0xa0000004, 0x04000058, 0x80010002, 0x80ff0001,
++    0xa0000004, 0xa0000005, 0x03000002, 0x80020002, 0x81ff0001, 0xa0000005,
++    0x04000058, 0x80020002, 0x80550002, 0xa0000004, 0xa0000005, 0x0300000b,
++    0x80010002, 0x80000002, 0x80550002, 0x04000058, 0x80010001, 0x81000002,
++    0x80ff0001, 0xa0000005, 0x03000005, 0x80080000, 0x80ff0000, 0x80ff0003,
++    0x03000002, 0x80080000, 0x80ff0000, 0xa0000005, 0x03000005, 0x80070000,
++    0x80240000, 0x80ff0000, 0x02000001, 0x80080000, 0x80000001, 0x02000001,
++    0x800f0800, 0x80e40000, 0x0000ffff,
+ };
+ 
+ } // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/bytecode/output.h b/src/d3d9/hdr/bytecode/output.h
+index f536721..e41c64a 100644
+--- a/src/d3d9/hdr/bytecode/output.h
++++ b/src/d3d9/hdr/bytecode/output.h
+@@ -6,78 +6,110 @@
+ namespace novafix::d3d9::hdr::bytecode {
+ 
+ inline constexpr DWORD kOutput[] = {
+-    0xffff0300, 0x05000051, 0xa00f0002, 0x00000000, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f0003, 0x3f800000, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f0004, 0x00000000, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f0005, 0x437f0000, 0x437f0000, 0x437f0000,
+-    0x00000000, 0x05000051, 0xa00f0006, 0x3f000000, 0x3f000000, 0x3f000000,
+-    0x00000000, 0x05000051, 0xa00f0007, 0x3b808081, 0x3b808081, 0x3b808081,
+-    0x00000000, 0x05000051, 0xa00f0008, 0x3fc00000, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f0009, 0x400ccccd, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f000a, 0x3a83126f, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f000b, 0x3fb8aa3b, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f000c, 0x3ee8ba2e, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f000d, 0x3f800000, 0x3f800000, 0x3f800000,
+-    0x00000000, 0x05000051, 0xa00f000e, 0xbf000000, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f000f, 0xbfc00000, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f0010, 0x400ccccd, 0x400ccccd, 0x400ccccd,
++    0xffff0300, 0x05000051, 0xa00f0003, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0004, 0x3f800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0005, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0006, 0x437f0000, 0x437f0000, 0x437f0000,
++    0x00000000, 0x05000051, 0xa00f0007, 0x3f000000, 0x3f000000, 0x3f000000,
++    0x00000000, 0x05000051, 0xa00f0008, 0x3b808081, 0x3b808081, 0x3b808081,
++    0x00000000, 0x05000051, 0xa00f0009, 0x3f800000, 0x3f800000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000a, 0x3fc00000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000b, 0x400ccccd, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000c, 0x3a83126f, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000d, 0x3fb8aa3b, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000e, 0x3ee8ba2e, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000f, 0x40d80000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0010, 0x3f800000, 0x3f800000, 0x3f800000,
++    0x00000000, 0x05000051, 0xa00f0011, 0xbf000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0012, 0xbfc00000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0013, 0x400ccccd, 0x400ccccd, 0x400ccccd,
++    0x00000000, 0x05000051, 0xa00f0014, 0x40000000, 0x00000000, 0x00000000,
+     0x00000000, 0x0200001f, 0x80000005, 0x90030000, 0x0200001f, 0x90000000,
+     0xa00f0802, 0x0200001f, 0x90000000, 0xa00f0801, 0x0200001f, 0x90000000,
+     0xa00f0800, 0x03000042, 0x800f0000, 0x90040000, 0xa0e40800, 0x03000005,
+     0x80070001, 0xa0aa0000, 0x80240000, 0x04000058, 0x80080001, 0xa1ff0000,
+-    0xa0000002, 0xa0000003, 0x02050029, 0x80ff0001, 0x81ff0001, 0x03000042,
++    0xa0000003, 0xa0000004, 0x02050029, 0x80ff0001, 0x81ff0001, 0x03000042,
+     0x800f0002, 0x90040000, 0xa0e40801, 0x0300000b, 0x80070002, 0x80240002,
+-    0xa0240004, 0x02000001, 0x80170003, 0x80240002, 0x03000005, 0x80070003,
+-    0x80240003, 0xa0240005, 0x03000002, 0x80070003, 0x80240003, 0xa0240006,
++    0xa0240005, 0x02000001, 0x80170003, 0x80240002, 0x03000005, 0x80070003,
++    0x80240003, 0xa0240006, 0x03000002, 0x80070003, 0x80240003, 0xa0240007,
+     0x02000013, 0x800f0004, 0x80240003, 0x03000002, 0x80070003, 0x80240003,
+-    0x81e40004, 0x03000005, 0x80070003, 0x80240003, 0xa0240007, 0x03000002,
+-    0x80080001, 0x81ff0000, 0xa0000003, 0x03000005, 0x80070003, 0x80240003,
++    0x81e40004, 0x03000005, 0x80070003, 0x80240003, 0xa0240008, 0x03000002,
++    0x80080001, 0x81ff0000, 0xa0000004, 0x03000005, 0x80070003, 0x80240003,
+     0x80ff0001, 0x03000002, 0x80070003, 0x80240000, 0x81240003, 0x02000001,
+-    0x80070004, 0x80240003, 0x04000058, 0x80080002, 0xa1550001, 0xa0000002,
+-    0xa0000003, 0x02050029, 0x80ff0002, 0x81ff0002, 0x03000042, 0x800f0005,
+-    0x90040000, 0xa0e40802, 0x03000002, 0x80070003, 0x80240003, 0x80240005,
++    0x80070004, 0x80240003, 0x04000058, 0x80030005, 0xa1590001, 0xa0040005,
++    0xa0040009, 0x02050029, 0x80000005, 0x81000005, 0x03000042, 0x800f0006,
++    0x90040000, 0xa0e40802, 0x03000002, 0x80070003, 0x80240003, 0x80240006,
+     0x02000001, 0x80070004, 0x80240003, 0x0000002a, 0x0000002b, 0x03000002,
+-    0x80080002, 0xa1000001, 0xa0000008, 0x04000058, 0x80080002, 0x80ff0002,
+-    0xa0000002, 0xa0000003, 0x0300000b, 0x80010003, 0x80550002, 0x80aa0002,
++    0x80080002, 0xa1000001, 0xa000000a, 0x04000058, 0x80080002, 0x80ff0002,
++    0xa0000003, 0xa0000004, 0x0300000b, 0x80010003, 0x80550002, 0x80aa0002,
+     0x0300000b, 0x80010003, 0x80000002, 0x80000003, 0x0300000b, 0x80010003,
+-    0x80000003, 0xa0000003, 0x0200000f, 0x80010003, 0x80000003, 0x03000005,
+-    0x80010003, 0x80000003, 0xa0000009, 0x0200000e, 0x80010003, 0x80000003,
++    0x80000003, 0xa0000004, 0x0200000f, 0x80010003, 0x80000003, 0x03000005,
++    0x80010003, 0x80000003, 0xa000000b, 0x0200000e, 0x80010003, 0x80000003,
+     0x03000005, 0x80010003, 0x80000003, 0xa0000000, 0x03000002, 0x80020003,
+-    0xa0550000, 0xa1000000, 0x0300000b, 0x80020003, 0x80550003, 0xa000000a,
++    0xa0550000, 0xa1000000, 0x0300000b, 0x80020003, 0x80550003, 0xa000000c,
+     0x03000002, 0x80040003, 0x80000003, 0xa1000000, 0x02000006, 0x80080003,
+     0x80550003, 0x03000005, 0x80040003, 0x81aa0003, 0x80ff0003, 0x03000005,
+-    0x80040003, 0x80aa0003, 0xa000000b, 0x0200000e, 0x80040003, 0x80aa0003,
++    0x80040003, 0x80aa0003, 0xa000000d, 0x0200000e, 0x80040003, 0x80aa0003,
+     0x02000001, 0x80040003, 0x81aa0003, 0x03000002, 0x80040003, 0x80aa0003,
+-    0xa0000003, 0x03000005, 0x80020003, 0x80550003, 0x80aa0003, 0x03000002,
++    0xa0000004, 0x03000005, 0x80020003, 0x80550003, 0x80aa0003, 0x03000002,
+     0x80020003, 0xa0000000, 0x80550003, 0x02000006, 0x80010003, 0x80000003,
+     0x03000005, 0x80010003, 0x80550003, 0x80000003, 0x0200000f, 0x80010003,
+-    0x80000003, 0x03000005, 0x80010003, 0x80000003, 0xa000000c, 0x0200000e,
++    0x80000003, 0x03000005, 0x80010003, 0x80000003, 0xa000000e, 0x0200000e,
+     0x80010003, 0x80000003, 0x02000001, 0x80070003, 0x80000003, 0x03000005,
+     0x80070003, 0x80240002, 0x80240003, 0x04000058, 0x80070002, 0x81ff0002,
+-    0x80240003, 0x80240002, 0x03000005, 0x80070002, 0x80240002, 0x80ff0001,
++    0x80240003, 0x80240002, 0x02000001, 0x80070003, 0x80240002, 0x02050029,
++    0x80550005, 0x81550005, 0x0300000b, 0x80080002, 0x80550002, 0x80aa0002,
++    0x0300000b, 0x80080002, 0x80000002, 0x80ff0002, 0x02000001, 0x80180002,
++    0x80ff0002, 0x03000002, 0x80080003, 0x81ff0002, 0xa0000004, 0x03000005,
++    0x80080002, 0x80ff0002, 0xa000000f, 0x03000005, 0x80080002, 0x80ff0002,
++    0x80ff0003, 0x03000005, 0x80080002, 0x80ff0002, 0x80ff0003, 0x03000005,
++    0x80080002, 0xa0aa0001, 0x80ff0002, 0x03000002, 0x80080002, 0x80ff0002,
++    0xa0000004, 0x0200000f, 0x80080002, 0x80ff0002, 0x03000005, 0x80080002,
++    0x80ff0002, 0xa000000e, 0x0200000e, 0x80080002, 0x80ff0002, 0x02000001,
++    0x80070005, 0x80ff0002, 0x03000005, 0x80070002, 0x80240002, 0x80240005,
++    0x02000001, 0x80070003, 0x80240002, 0x0000002a, 0x0000002b, 0x02000001,
++    0x80070002, 0x80240003, 0x03000005, 0x80070002, 0x80240002, 0x80ff0001,
+     0x02000001, 0x80070003, 0x80240004, 0x04000058, 0x80070003, 0x81240003,
+-    0xa0240004, 0xa024000d, 0x02000001, 0x80070005, 0x80240004, 0x03000005,
++    0xa0240005, 0xa0240010, 0x02000001, 0x80070005, 0x80240004, 0x03000005,
+     0x80070005, 0xa0aa0000, 0x80240005, 0x04000058, 0x80070003, 0x81240003,
+     0x80240004, 0x80240005, 0x03000002, 0x80070002, 0x80240002, 0x80240003,
+     0x02000001, 0x80070001, 0x80240002, 0x0000002a, 0x0000002b, 0x02000001,
+-    0x80070002, 0x80240001, 0x0300000b, 0x80070002, 0x80240002, 0xa0240004,
++    0x80070002, 0x80240001, 0x0300000b, 0x80070002, 0x80240002, 0xa0240005,
+     0x02000001, 0x80070001, 0x80240002, 0x03000002, 0x80080001, 0xa0000001,
+-    0xa000000e, 0x04000058, 0x80080001, 0x80ff0001, 0xa0000002, 0xa0000003,
++    0xa0000011, 0x04000058, 0x80080001, 0x80ff0001, 0xa0000003, 0xa0000004,
+     0x02050029, 0x80ff0001, 0x81ff0001, 0x02000001, 0x80070001, 0x80240000,
+-    0x0000002a, 0x03000002, 0x80010000, 0xa0000001, 0xa000000f, 0x04000058,
+-    0x80010000, 0x80000000, 0xa0000002, 0xa0000003, 0x02050029, 0x80000000,
+-    0x81000000, 0x0200000f, 0x80010000, 0x80000002, 0x0200000f, 0x80020000,
+-    0x80550002, 0x0200000f, 0x80040000, 0x80aa0002, 0x03000005, 0x80070000,
+-    0x80240000, 0xa0240010, 0x0200000e, 0x80010002, 0x80000000, 0x0200000e,
+-    0x80020002, 0x80550000, 0x0200000e, 0x80040002, 0x80aa0000, 0x03000005,
+-    0x80070000, 0x80240002, 0xa0000000, 0x0300000b, 0x80080000, 0x80550000,
+-    0x80aa0000, 0x0300000b, 0x80080000, 0x80000000, 0x80ff0000, 0x0300000b,
+-    0x80080000, 0x80ff0000, 0xa000000a, 0x02000006, 0x80080000, 0x80ff0000,
+-    0x03000005, 0x80080000, 0xa0550000, 0x80ff0000, 0x0300000a, 0x80080000,
+-    0x80ff0000, 0xa0000003, 0x03000005, 0x80070000, 0x80240000, 0x80ff0000,
+-    0x02000001, 0x80070001, 0x80240000, 0x0000002a, 0x0000002b, 0x0000002b,
+-    0x02000001, 0x80070000, 0x80240001, 0x02000001, 0x80080000, 0xa0000003,
+-    0x02000001, 0x800f0800, 0x80e40000, 0x0000ffff,
++    0x0000002a, 0x03000002, 0x80080001, 0xa0000001, 0xa0000012, 0x04000058,
++    0x80080001, 0x80ff0001, 0xa0000003, 0xa0000004, 0x02050029, 0x80ff0001,
++    0x81ff0001, 0x0200000f, 0x80010003, 0x80000002, 0x0200000f, 0x80020003,
++    0x80550002, 0x0200000f, 0x80040003, 0x80aa0002, 0x03000005, 0x80070002,
++    0x80240003, 0xa0240013, 0x0200000e, 0x80010003, 0x80000002, 0x0200000e,
++    0x80020003, 0x80550002, 0x0200000e, 0x80040003, 0x80aa0002, 0x03000005,
++    0x80070002, 0x80240003, 0xa0000000, 0x0300000b, 0x80080001, 0x80550002,
++    0x80aa0002, 0x0300000b, 0x80080001, 0x80000002, 0x80ff0001, 0x0300000b,
++    0x80080001, 0x80ff0001, 0xa000000c, 0x02000006, 0x80080001, 0x80ff0001,
++    0x03000005, 0x80080001, 0xa0550000, 0x80ff0001, 0x0300000a, 0x80080001,
++    0x80ff0001, 0xa0000004, 0x03000005, 0x80070002, 0x80240002, 0x80ff0001,
++    0x02000001, 0x80070001, 0x80240002, 0x0000002a, 0x0000002b, 0x0000002b,
++    0x04000058, 0x80080001, 0xa1000002, 0xa0000003, 0xa0000004, 0x02050029,
++    0x80ff0001, 0x81ff0001, 0x03000002, 0x80080001, 0x90000000, 0xa1000002,
++    0x04000058, 0x80010002, 0x80ff0001, 0xa0000003, 0xa0000004, 0x03000002,
++    0x80020002, 0xa1000001, 0xa000000a, 0x04000058, 0x80020002, 0x80550002,
++    0xa0000003, 0xa0000004, 0x0200000f, 0x80010003, 0x80000000, 0x0200000f,
++    0x80020003, 0x80550000, 0x0200000f, 0x80040003, 0x80aa0000, 0x03000005,
++    0x80070003, 0x80240003, 0xa0240013, 0x0200000e, 0x80010004, 0x80000003,
++    0x0200000e, 0x80020004, 0x80550003, 0x0200000e, 0x80040004, 0x80aa0003,
++    0x03000005, 0x80070003, 0x80240004, 0xa0550002, 0x04000058, 0x80070000,
++    0x81550002, 0x80240003, 0x80240000, 0x02000001, 0x800e0002, 0x80900001,
++    0x04000058, 0x80070000, 0x81000002, 0x80790002, 0x80240000, 0x02000023,
++    0x80080000, 0x80ff0001, 0x03000005, 0x80080001, 0xa0aa0002, 0xa0000014,
++    0x03000002, 0x80080001, 0x80ff0000, 0x81ff0001, 0x04000058, 0x80080001,
++    0x80ff0001, 0xa0000003, 0xa0000004, 0x03000002, 0x80080000, 0x80ff0000,
++    0xa1aa0002, 0x04000058, 0x80080000, 0x80ff0000, 0xa0000003, 0xa0000004,
++    0x04000058, 0x80080000, 0x81ff0000, 0xa0000003, 0xa0000000, 0x04000058,
++    0x80070000, 0x81ff0001, 0x80240000, 0x80ff0000, 0x02000001, 0x80070001,
++    0x80240000, 0x0000002a, 0x0000002b, 0x02000001, 0x80070000, 0x80240001,
++    0x02000001, 0x80080000, 0xa0000004, 0x02000001, 0x800f0800, 0x80e40000,
++    0x0000ffff,
+ };
+ 
+ } // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/hdr_pipeline.cpp b/src/d3d9/hdr/hdr_pipeline.cpp
+index 1aeb08f..b0e470e 100644
+--- a/src/d3d9/hdr/hdr_pipeline.cpp
++++ b/src/d3d9/hdr/hdr_pipeline.cpp
+@@ -568,6 +568,17 @@ bool BeginHud(IDirect3DDevice9* device, IDirect3DSurface9* source,
+     return true;
+ }
+ 
++// The compare view: the picture is SDR left of this, in uv.
++float SdrSide(const settings::GraphicsSettings& settings) {
++    if (g_status != Status::Hdr) return 0.0f;
++    switch (settings.hdrCompare) {
++    case settings::HdrCompare::Off: break;
++    case settings::HdrCompare::Split: return 0.5f;
++    case settings::HdrCompare::Sdr: return 2.0f;
++    }
++    return 0.0f;
++}
++
+ // Puts both layers together in `target`, keeping the light above white.
+ bool MergeLayers(IDirect3DDevice9* device, IDirect3DSurface9* hud,
+                  IDirect3DTexture9*& target) {
+@@ -580,7 +591,8 @@ bool MergeLayers(IDirect3DDevice9* device, IDirect3DSurface9* hud,
+         merged->GetSurfaceLevel(0, &surface);
+         const bool lights = g_lightsLive && hud == g_hudSurface;
+         const float constants[]{
+-            1, 1, HudGain(Levels()), 1, kEncodeNothing, lights ? 1.0f : 0.0f, 0, 0};
++            1, 1, HudGain(Levels()), 1, kEncodeNothing, lights ? 1.0f : 0.0f, 0, 0,
++            SdrSide(Levels()), 0, 0, 0};
+         IDirect3DBaseTexture9* const layers[]{
+             ui, g_objects.picture, lights ? g_objects.lights : nullptr};
+         drawn = DrawQuad(device, surface,
+@@ -694,10 +706,19 @@ void Present(IDirect3DDevice9* device) {
+     }
+     const bool lights = layered && g_lightsLive;
+     const float paper = settings.hdrPaperWhite / kScRgbNits;
++    const bool hdr = g_status == Status::Hdr;
++    const float sdrSide = SdrSide(settings);
++    // 2 pixels at 1280x720, with as much black on either side of it
++    const float halfLine = sdrSide == 0.5f
++        ? std::max(1.0f, std::round(static_cast<float>(description.Height) / 720.0f)) /
++              static_cast<float>(description.Width)
++        : 0.0f;
+     const float constants[]{
+         paper, settings.hdrPeak / kScRgbNits, HudGain(settings), layered ? 1.0f : 0.0f,
+-        g_status == Status::Hdr ? kEncodeScRgb : kEncodeSdr,
+-        lights ? 1.0f : 0.0f, 0, 0};
++        hdr ? kEncodeScRgb : kEncodeSdr, lights ? 1.0f : 0.0f,
++        hdr ? settings.hdrMidTones - 1.0f : 0.0f, 0,
++        sdrSide, std::min(settings.hdrCompareWhite, settings.hdrPeak) / kScRgbNits,
++        halfLine, 0};
+     IDirect3DBaseTexture9* const textures[]{
+         ui, layered ? g_objects.picture : nullptr,
+         lights ? g_objects.lights : nullptr};
+@@ -1082,7 +1103,8 @@ bool DrawBoostedComposite(IDirect3DDevice9* device,
+     const float constants[]{
+         boost.sky, boost.aroundSun, boost.sparkle, boost.inverseMost,
+         boost.sunX, boost.sunY,
+-        static_cast<float>(g_sceneWidth) / static_cast<float>(g_sceneHeight), 0};
++        static_cast<float>(g_sceneWidth) / static_cast<float>(g_sceneHeight),
++        SdrSide(Levels())};
+     std::array<float, std::size(constants)> oldConstants{};
+     Raw(device, kGetPixelShaderConstantF, kFirstConstant, oldConstants.data(), 2u);
+     Raw(device, kSetPixelShaderConstantF, kFirstConstant,
+diff --git a/src/d3d9/hdr/highlight_composite.hlsl b/src/d3d9/hdr/highlight_composite.hlsl
+index 2c1f49b..40a57af 100644
+--- a/src/d3d9/hdr/highlight_composite.hlsl
++++ b/src/d3d9/hdr/highlight_composite.hlsl
+@@ -13,7 +13,7 @@ sampler2D limitMap : register(s7);
+ float4 colorScale : register(c0);
+ float4 blendFactor : register(c1);
+ float4 strength : register(c2); // sky, more of it around the sun, sparkle, 1 / most useful boost
+-float4 sun : register(c3);      // position in uv, width / height
++float4 sun : register(c3);      // position in uv, width / height, no boost left of this
+ 
+ float4 main(float2 uv : TEXCOORD0) : COLOR {
+     const float4 glare = saturate(
+@@ -32,8 +32,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
+     const float share = saturate(limits.b * strength.w);
+     const float sky = strength.x * share + strength.y * near * lerp(share, 1, near);
+     const float sparkle = strength.z * share;
+-    const float boost = sky * SkyShare(source.a, light) +
+-                        sparkle * SparkleShare(source.a, light);
++    const float boost = uv.x < sun.w ? 0 :
++        sky * SkyShare(source.a, light) + sparkle * SparkleShare(source.a, light);
+     // The marks end here: anything marked was opaque.
+     const float alpha = source.a < 0 || source.a > 1 ? 1 : source.a;
+     return float4(plain * (1 + boost * limits.a), alpha);
+diff --git a/src/d3d9/hdr/output.hlsl b/src/d3d9/hdr/output.hlsl
+index d4b81d8..6dc3043 100644
+--- a/src/d3d9/hdr/output.hlsl
++++ b/src/d3d9/hdr/output.hlsl
+@@ -3,7 +3,8 @@ sampler2D uiMap : register(s0);      // the game's own 8-bit result, alpha = HUD
+ sampler2D pictureMap : register(s1); // HUD-less picture, FP16, white = 1
+ sampler2D lightsMap : register(s2);  // the HUD's light above its white (hud_lights.h)
+ float4 levels : register(c0);        // paper white, peak (both nits / 80), HUD gain, has picture
+-float4 mode : register(c1);          // x: 0 = SDR, 1 = scRGB, 2 = layers merged only; y: has lights
++float4 mode : register(c1);          // x: 0 = SDR, 1 = scRGB, 2 = layers merged only; y: has lights; z: lift of the mid-tones
++float4 compare : register(c2);       // the game's own SDR left of x, its white (nits / 80), half the dividing line's width
+ 
+ // Untouched up to paper white, then rolled off towards the display's peak.
+ // One factor for all channels keeps the hue.
+@@ -15,6 +16,16 @@ float3 RollOff(float3 picture) {
+     return picture * pow(rolled / light, 1 / 2.2);
+ }
+ 
++// Brightens what lies between black and paper white. Nothing at either end, and
++// it flattens out before white, so highlights stay as they are. Black isn't
++// lifted, nor is the noise near it. One factor for all channels, as above.
++float3 LiftMidTones(float3 picture) {
++    const float level = saturate(max(picture.r, max(picture.g, picture.b)));
++    const float below = 1 - level;
++    const float share = 6.75 * level * below * below; // 1 at a third, 9% of white's light
++    return picture * pow(1 + mode.z * share, 1 / 2.2);
++}
++
+ float4 main(float2 uv : TEXCOORD0) : COLOR {
+     const float4 ui = tex2D(uiMap, uv);
+     float3 color = levels.z * ui.rgb; // no picture: all of it is interface
+@@ -27,8 +38,10 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
+         const float through = 1 - ui.a;
+         float3 hud = ui.rgb - stored * through;
+         if (mode.y > 0) hud += tex2D(lightsMap, uv).rgb;
+-        // The HUD isn't rolled off, so its white is as bright as asked for
+-        color = (mode.x > 1.5 ? picture : RollOff(picture)) * through +
++        // The HUD isn't rolled off or lifted, so its white is as bright as asked for
++        float3 shown = mode.x > 1.5 ? picture : RollOff(picture);
++        if (mode.z > 0) shown = LiftMidTones(shown);
++        color = shown * through +
+                 (hud > 0 ? levels.z * hud : hud);
+     }
+     color = max(color, 0);
+@@ -40,5 +53,12 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
+         const float brightest = max(light.r, max(light.g, light.b));
+         color = light * min(levels.y / max(brightest, 0.001), 1);
+     }
++    if (compare.x > 0) {
++        if (uv.x < compare.x) {
++            color = mode.x > 1.5 ? ui.rgb : pow(ui.rgb, 2.2) * compare.y;
++        }
++        const float away = abs(uv.x - compare.x);
++        if (away < 2 * compare.z) color = away < compare.z ? levels.x : 0;
++    }
+     return float4(color, 1);
+ }
+diff --git a/src/input/direct_input/direct_input.cpp b/src/input/direct_input/direct_input.cpp
+index 1651cd3..185b0fe 100644
+--- a/src/input/direct_input/direct_input.cpp
++++ b/src/input/direct_input/direct_input.cpp
+@@ -392,12 +392,12 @@ HRESULT STDMETHODCALLTYPE GetDeviceStateHook(IDirectInputDevice8A* self, DWORD s
+     }
+     if (observation.kind == DeviceKind::Keyboard) {
+         const settings::InputSettings inputSettings = settings::ActiveInput();
+-        const unsigned primary =
+-            OverlayHotkeyDirectInputKey(inputSettings.overlayHotkey);
+-        const unsigned alternate =
+-            OverlayHotkeyDirectInputKey(inputSettings.alternateOverlayHotkey);
+-        if (primary < size) static_cast<unsigned char*>(data)[primary] = 0;
+-        if (alternate < size) static_cast<unsigned char*>(data)[alternate] = 0;
++        for (const settings::OverlayHotkey hotkey :
++             {inputSettings.overlayHotkey, inputSettings.alternateOverlayHotkey,
++              inputSettings.compareHotkey}) {
++            const unsigned key = OverlayHotkeyDirectInputKey(hotkey);
++            if (key < size) static_cast<unsigned char*>(data)[key] = 0;
++        }
+     }
+     return result;
+ }
+diff --git a/src/input/direct_input/direct_input_state.cpp b/src/input/direct_input/direct_input_state.cpp
+index 402e390..151c29b 100644
+--- a/src/input/direct_input/direct_input_state.cpp
++++ b/src/input/direct_input/direct_input_state.cpp
+@@ -37,12 +37,8 @@ DirectInputStateObservation DirectInputStateTracker::ObserveKeyboard(
+ 
+     if (sample.current && sample.comparable) {
+         const settings::InputSettings inputSettings = settings::ActiveInput();
+-        const unsigned primary =
+-            OverlayHotkeyDirectInputKey(inputSettings.overlayHotkey);
+-        const unsigned alternate =
+-            OverlayHotkeyDirectInputKey(inputSettings.alternateOverlayHotkey);
+         for (DWORD index = 0; index < sample.size; ++index) {
+-            if (index == primary || index == alternate) continue;
++            if (IsOverlayHotkeyDirectInputKey(index, inputSettings)) continue;
+             if ((sample.current[index] & 0x80u) != 0 &&
+                 (previous_[index] & 0x80u) == 0) {
+                 observation.active = true;
+diff --git a/src/overlay/input/overlay_gamepad.cpp b/src/overlay/input/overlay_gamepad.cpp
+index 0104ff7..3cac2e2 100644
+--- a/src/overlay/input/overlay_gamepad.cpp
++++ b/src/overlay/input/overlay_gamepad.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cstdint>
++#include <utility>
+ 
+ #include "imgui.h"
+ 
+@@ -23,6 +24,8 @@ struct HotkeyState {
+     std::uint8_t connectedMask{};
+     bool connected{};
+     bool wasDown{};
++    bool compareWasDown{};
++    bool comparePressed{};
+ };
+ 
+ HotkeyState g_hotkey;
+@@ -101,6 +104,12 @@ bool PollToggle(settings::OverlayGamepadHotkey binding, bool menuOpen) {
+         g_releasePending.store(false, std::memory_order_release);
+     }
+ 
++    const bool compareDown = (g_hotkey.state.buttons & XINPUT_GAMEPAD_X) != 0u;
++    if (menuOpen && compareDown && !g_hotkey.compareWasDown) {
++        g_hotkey.comparePressed = true;
++    }
++    g_hotkey.compareWasDown = compareDown;
++
+     const bool down = enabled && anyDown;
+     if (g_hotkey.binding != binding) {
+         g_hotkey.binding = binding;
+@@ -114,6 +123,10 @@ bool PollToggle(settings::OverlayGamepadHotkey binding, bool menuOpen) {
+     return pressed;
+ }
+ 
++bool TakeComparePress() {
++    return std::exchange(g_hotkey.comparePressed, false);
++}
++
+ void FeedNavigation() {
+     ImGuiIO& io = ImGui::GetIO();
+     if (!g_hotkey.connected) {
+diff --git a/src/overlay/input/overlay_gamepad.h b/src/overlay/input/overlay_gamepad.h
+index 2f4df3a..09332fb 100644
+--- a/src/overlay/input/overlay_gamepad.h
++++ b/src/overlay/input/overlay_gamepad.h
+@@ -5,6 +5,8 @@
+ namespace novafix::input::overlay_gamepad {
+ 
+ bool PollToggle(settings::OverlayGamepadHotkey binding, bool menuOpen);
++// X was pressed since the last call, with the menu open. ImGui never sees X.
++bool TakeComparePress();
+ void FeedNavigation();
+ float RightStickScrollY();
+ void HoldUntilReleased();
+diff --git a/src/overlay/input/overlay_hotkey.cpp b/src/overlay/input/overlay_hotkey.cpp
+index f55f9ea..ca5e362 100644
+--- a/src/overlay/input/overlay_hotkey.cpp
++++ b/src/overlay/input/overlay_hotkey.cpp
+@@ -67,13 +67,15 @@ bool IsOverlayHotkeyVirtualKey(int key,
+                               const settings::InputSettings& settings) {
+     return key != 0 &&
+            (key == OverlayHotkeyVirtualKey(settings.overlayHotkey) ||
+-            key == OverlayHotkeyVirtualKey(settings.alternateOverlayHotkey));
++            key == OverlayHotkeyVirtualKey(settings.alternateOverlayHotkey) ||
++            key == OverlayHotkeyVirtualKey(settings.compareHotkey));
+ }
+ 
+ bool IsOverlayHotkeyDirectInputKey(unsigned key,
+                                   const settings::InputSettings& settings) {
+     return key == OverlayHotkeyDirectInputKey(settings.overlayHotkey) ||
+-           key == OverlayHotkeyDirectInputKey(settings.alternateOverlayHotkey);
++           key == OverlayHotkeyDirectInputKey(settings.alternateOverlayHotkey) ||
++           key == OverlayHotkeyDirectInputKey(settings.compareHotkey);
+ }
+ 
+ } // namespace novafix::input
+diff --git a/src/overlay/overlay.cpp b/src/overlay/overlay.cpp
+index 51ca2ef..268c9af 100644
+--- a/src/overlay/overlay.cpp
++++ b/src/overlay/overlay.cpp
+@@ -12,7 +12,9 @@
+ #include "overlay/input/overlay_hotkey.h"
+ #include "input/win32_input.h"
+ #include "settings/performance_settings.h"
++#include "settings/graphics_settings.h"
+ #include "settings/input_settings.h"
++#include "overlay/panels/pulse_panel.h"
+ #include "overlay/settings_window.h"
+ #include "overlay/ui_state.h"
+ 
+@@ -21,6 +23,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <cmath>
+ #include <cstdio>
+ #include <mutex>
+ #include <optional>
+@@ -60,6 +63,9 @@ struct HotkeyState {
+ 
+ HotkeyState g_primaryHotkey;
+ HotkeyState g_alternateHotkey;
++HotkeyState g_compareHotkey;
++settings::HdrCompare g_labelledCompare{settings::HdrCompare::Off};
++ULONGLONG g_compareLabelUntil{};
+ std::atomic_bool g_navigationFocusRequested{false};
+ std::atomic_bool g_openedByGamepad{false};
+ std::atomic_bool g_centerPanelRequested{false};
+@@ -176,6 +182,12 @@ void ToggleIfRequested() {
+         UpdateHotkey(settings.alternateOverlayHotkey, g_alternateHotkey);
+     const bool gamepadPressed = input::overlay_gamepad::PollToggle(
+         settings.overlayGamepadHotkey, IsOpen());
++    const bool compareKey = UpdateHotkey(settings.compareHotkey, g_compareHotkey);
++    const bool compareButton = input::overlay_gamepad::TakeComparePress();
++    if ((compareKey || compareButton) && settings.compareHotkey !=
++            settings::OverlayHotkey::Disabled && IsWindowActive()) {
++        ui::StepCompare();
++    }
+     if ((!primaryPressed && !alternatePressed && !gamepadPressed) ||
+         !IsWindowActive()) {
+         return;
+@@ -292,6 +304,51 @@ void DrawFpsCounter() {
+     drawList->AddText(font, fontSize, textPos, IM_COL32_WHITE, text);
+ }
+ 
++// Says which picture is which: always while both are there, otherwise for a
++// moment after a change.
++bool WantsCompareLabels() {
++    const settings::HdrCompare compare = settings::Active().hdrCompare;
++    if (d3d9::hdr::CurrentStatus() != d3d9::hdr::Status::Hdr) return false;
++    if (compare != g_labelledCompare) {
++        g_labelledCompare = compare;
++        g_compareLabelUntil = GetTickCount64() + 3000u;
++    }
++    return compare == settings::HdrCompare::Split ||
++           GetTickCount64() < g_compareLabelUntil;
++}
++
++void DrawCompareLabels() {
++    const ImVec2 display = ImGui::GetIO().DisplaySize;
++    const float scale = std::max(1.0f, display.y / 720.0f);
++    const float fontSize = 14.0f * scale;
++    const ImVec2 pad{7.0f * scale, 3.0f * scale};
++    ImFont* const font = ImGui::GetFont();
++    ImDrawList* const drawList = ImGui::GetForegroundDrawList();
++    // `side`: the box ends left of the middle, sits on it, or starts right of it
++    const auto label = [&](const char* text, float side) {
++        const ImVec2 size = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
++        const ImVec2 box{size.x + pad.x * 2.0f, size.y + pad.y * 2.0f};
++        const ImVec2 corner{
++            std::round(display.x * 0.5f - box.x * 0.5f +
++                       side * (box.x * 0.5f + 10.0f * scale)),
++            std::round(12.0f * scale)};
++        drawList->AddRectFilled(
++            corner, ImVec2(corner.x + box.x, corner.y + box.y),
++            IM_COL32(0, 0, 0, 200));
++        drawList->AddText(font, fontSize,
++                          ImVec2(corner.x + pad.x, corner.y + pad.y),
++                          IM_COL32_WHITE, text);
++    };
++    switch (settings::Active().hdrCompare) {
++    case settings::HdrCompare::Off: label("HDR", 0.0f); break;
++    case settings::HdrCompare::Sdr: label("SDR", 0.0f); break;
++    case settings::HdrCompare::Split:
++        label("SDR", -1.0f);
++        label("HDR", 1.0f);
++        break;
++    }
++}
++
+ void DrawTextNotification(std::string_view text) {
+     if (text.empty()) return;
+ 
+@@ -365,7 +422,7 @@ void DrawPanelWindow() {
+     }
+ }
+ 
+-void DrawOverlay(bool drawPanel, bool drawCounter,
++void DrawOverlay(bool drawPanel, bool drawCounter, bool drawCompare,
+                  std::string_view textNotification) {
+     const bool wantClassic = settings::ActiveInput().classicOverlayStyle;
+     if (wantClassic != g_activeClassicStyle) {
+@@ -414,6 +471,7 @@ void DrawOverlay(bool drawPanel, bool drawCounter,
+     }
+ 
+     if (drawCounter) DrawFpsCounter();
++    if (drawCompare) DrawCompareLabels();
+     if (!textNotification.empty()) DrawTextNotification(textNotification);
+     if (drawPanel) {
+         if (g_mainPanelVisible) DrawPanelWindow();
+@@ -568,9 +626,10 @@ void OnPresent(IDirect3DDevice9* device) {
+     input::SetOverlayNativeCursorVisible(windowActive && drawPanel);
+     const bool drawCounter =
+         settings::ActivePerformance().showFpsCounter;
++    const bool drawCompare = WantsCompareLabels();
+     const bool notificationActive =
+         g_textNotificationActive.load(std::memory_order_acquire);
+-    if (!drawPanel && !drawCounter && !notificationActive) {
++    if (!drawPanel && !drawCounter && !drawCompare && !notificationActive) {
+         return;
+     }
+ 
+@@ -593,7 +652,7 @@ void OnPresent(IDirect3DDevice9* device) {
+             g_textNotificationActive.store(false, std::memory_order_release);
+         }
+     }
+-    if ((!drawPanel && !drawCounter && textNotification.empty()) ||
++    if ((!drawPanel && !drawCounter && !drawCompare && textNotification.empty()) ||
+         !windowActive) return;
+     if (!g_device && !Initialize(device)) return;
+     if (device != g_device || !g_imguiReady) return;
+@@ -601,7 +660,7 @@ void OnPresent(IDirect3DDevice9* device) {
+ 
+     DrainPendingWin32MessagesLocked();
+     if (drawPanel) ClipCursor(nullptr);
+-    DrawOverlay(drawPanel, drawCounter, textNotification);
++    DrawOverlay(drawPanel, drawCounter, drawCompare, textNotification);
+ }
+ 
+ bool OwnsDevice(IDirect3DDevice9* device) {
+diff --git a/src/overlay/panels/graphics_panel.cpp b/src/overlay/panels/graphics_panel.cpp
+index fe95fd3..af50c6a 100644
+--- a/src/overlay/panels/graphics_panel.cpp
++++ b/src/overlay/panels/graphics_panel.cpp
+@@ -301,6 +301,10 @@ void DrawHdrSettings() {
+         DrawHdrSlider(
+             "Paper white", "Brightness of a white surface in the 3D picture",
+             "##HdrPaperWhite", g_settings.hdrPaperWhite, 80.0f, 600.0f, 1.0f);
++        DrawHdrSlider(
++            "Mid-tones",
++            "Brightens the 3D picture between black and white, and leaves both as they are. 1 is off",
++            "##HdrMidTones", g_settings.hdrMidTones, 1.0f, 1.5f, 0.05f, "%.2f");
+         DrawHdrSlider(
+             "HUD brightness", "Brightness of white in the HUD and menus",
+             "##HdrHudBrightness", g_settings.hdrHudBrightness, 80.0f, 600.0f,
+diff --git a/src/overlay/panels/pulse_panel.cpp b/src/overlay/panels/pulse_panel.cpp
+index 1072a16..52d9900 100644
+--- a/src/overlay/panels/pulse_panel.cpp
++++ b/src/overlay/panels/pulse_panel.cpp
+@@ -7,7 +7,9 @@
+ #include <imgui.h>
+ 
+ #include <cmath>
++#include <cstddef>
+ #include <cstdio>
++#include <iterator>
+ #include <string>
+ 
+ namespace novafix::ui {
+@@ -31,6 +33,9 @@ constexpr Level kLevels[]{
+     {"HDR.PictureWhite", "Picture brightness",
+      "How bright normal white is in the 3D picture",
+      &pulse::Settings::hdrPicture, 80.0f, 600.0f, 1.0f, "%.0f nits"},
++    {"HDR.MidTones", "Mid-tones",
++     "Brightens the 3D picture between black and white. 1 is off",
++     &pulse::Settings::hdrMidTones, 1.0f, 1.5f, 0.05f, "%.2f"},
+     {"HDR.Peak", "Brightest highlight",
+      "The most your display can show in a small area",
+      &pulse::Settings::hdrPeak, 400.0f, 4000.0f, 10.0f, "%.0f nits"},
+@@ -48,6 +53,13 @@ constexpr Level kLevels[]{
+      &pulse::Settings::hdrHudAccents, 1.0f, 4.0f, 0.1f, "%.1f"},
+ };
+ 
++constexpr Level kCompareWhite{
++    "HDR.CompareWhite", "Brightness of the SDR picture",
++    "Only for comparing: how bright white is in it",
++    &pulse::Settings::hdrCompareWhite, 80.0f, 600.0f, 1.0f, "%.0f nits"};
++
++constexpr const char* kCompareNames[]{"Off", "Split", "SDR"};
++
+ // Moved but not saved yet
+ const Level* g_moved{};
+ 
+@@ -71,8 +83,28 @@ void DrawLevel(const Level& level) {
+     if (ImGui::IsItemDeactivatedAfterEdit()) FinishPulseEdit();
+ }
+ 
++void DrawCompare() {
++    widgets::SettingRow("Compare with SDR",
++                        "The game's own picture, on the left half or everywhere. "
++                        "F11 or X / Square steps through these. Off again at the next start");
++    const int current = static_cast<int>(pulse::Current().hdrCompare);
++    for (int index = 0; index < static_cast<int>(std::size(kCompareNames)); ++index) {
++        if (index) ImGui::SameLine();
++        if (ImGui::RadioButton(kCompareNames[index], index == current)) {
++            (void)pulse::Save(pulse::kCompareId, kCompareNames[index]);
++        }
++    }
++}
++
+ } // namespace
+ 
++void StepCompare() {
++    if (d3d9::hdr::CurrentStatus() != d3d9::hdr::Status::Hdr) return;
++    const auto next = (static_cast<std::size_t>(pulse::Current().hdrCompare) + 1u) %
++                      std::size(kCompareNames);
++    (void)pulse::Save(pulse::kCompareId, kCompareNames[next]);
++}
++
+ void FinishPulseEdit() {
+     if (!g_moved) return;
+     (void)pulse::Save(g_moved->id, Text(pulse::Current().*g_moved->value));
+@@ -89,6 +121,8 @@ void DrawPulsePanel() {
+             DrawLevel(level);
+             ImGui::PopID();
+         }
++        DrawCompare();
++        DrawLevel(kCompareWhite);
+         widgets::EndSettingsTable();
+     }
+     ImGui::EndDisabled();
+diff --git a/src/overlay/panels/pulse_panel.h b/src/overlay/panels/pulse_panel.h
+index 5c52198..45a1d5d 100644
+--- a/src/overlay/panels/pulse_panel.h
++++ b/src/overlay/panels/pulse_panel.h
+@@ -7,5 +7,7 @@ namespace novafix::ui {
+ // an old value back over a change made in Quiver.
+ void DrawPulsePanel();
+ void FinishPulseEdit();
++// Off, Split, SDR, Off, ... Does nothing without HDR.
++void StepCompare();
+ 
+ } // namespace novafix::ui
+diff --git a/src/overlay/settings_window.cpp b/src/overlay/settings_window.cpp
+index 95ce70c..6e6c206 100644
+--- a/src/overlay/settings_window.cpp
++++ b/src/overlay/settings_window.cpp
+@@ -328,7 +328,9 @@ void DrawRestart(HWND gameWindow) {
+         leftContent = true;
+     } else if (overlay::OpenedByGamepad()) {
+         ImGui::AlignTextToFramePadding();
+-        ImGui::TextDisabled("Y / Triangle - Close");
++        ImGui::TextDisabled(settings::pulse_source::Active()
++            ? "Y / Triangle - Close    X / Square - Compare with SDR"
++            : "Y / Triangle - Close");
+         leftContent = true;
+     }
+ 
+diff --git a/src/pulse/quiver_link.cpp b/src/pulse/quiver_link.cpp
+index 6ba1c93..c38d5e8 100644
+--- a/src/pulse/quiver_link.cpp
++++ b/src/pulse/quiver_link.cpp
+@@ -5,6 +5,8 @@
+ #include <windows.h>
+ 
+ #include <string>
++#include <string_view>
++#include <utility>
+ 
+ #if defined(__clang__)
+ #pragma clang diagnostic push
+@@ -37,14 +39,31 @@ int OnValues(void*, const quiver_value* values, int count) {
+     return 0;
+ }
+ 
++// The values Quiver connects with. All but the compare view, which may be left
++// from the last run.
++void TakeSnapshot() {
++    ForEachLiveId(
++        [](void*, const char* id) {
++            char text[256]{};
++            if (std::string_view(id) != kCompareId &&
++                quiver_get(g_quiver, id, text, sizeof(text))) {
++                (void)Set(id, text);
++            }
++        },
++        nullptr);
++    Publish();
++}
++
+ DWORD WINAPI Run(void*) {
+-    g_quiver = quiver_open("pulse", nullptr, 0);
++    g_quiver = quiver_open("pulse", nullptr, QUIVER_NO_SNAPSHOT);
+     quiver_on_values_cb(g_quiver, &OnValues, nullptr);
+     ForEachLiveId(
+         [](void*, const char* id) { quiver_handle_option(g_quiver, id); },
+         nullptr);
+-    for (;;) {
++    for (bool connected = false;;) {
+         Reread();
++        const bool before = std::exchange(connected, quiver_connected(g_quiver) != 0);
++        if (connected && !before) TakeSnapshot();
+         for (std::string id, text; TakeSaved(id, text);) {
+             quiver_changed(g_quiver, id.c_str(), text.c_str(), 1);
+         }
+diff --git a/src/pulse/settings.cpp b/src/pulse/settings.cpp
+index a580816..81c3588 100644
+--- a/src/pulse/settings.cpp
++++ b/src/pulse/settings.cpp
+@@ -145,6 +145,11 @@ const Key kKeys[]{
+               Read(s.hdrCrystalSparkle, t, 0.0f, 3.0f)),
+     PULSE_KEY("HDR.HudStars", kLive, Read(s.hdrHudStars, t, 1.0f, 4.0f)),
+     PULSE_KEY("HDR.HudAccents", kLive, Read(s.hdrHudAccents, t, 1.0f, 4.0f)),
++    PULSE_KEY("HDR.MidTones", kLive, Read(s.hdrMidTones, t, 1.0f, 1.5f)),
++    PULSE_KEY("HDR.Compare", kLive,
++              Read(s.hdrCompare, t, {"Off", "Split", "SDR"})),
++    PULSE_KEY("HDR.CompareWhite", kLive,
++              Read(s.hdrCompareWhite, t, 80.0f, 600.0f)),
+ 
+     PULSE_KEY("Screen.WindowMode", kNextStart,
+               Read(s.windowMode, t, {"Fullscreen", "Borderless", "Windowed"})),
+@@ -338,6 +343,7 @@ BOOL CALLBACK Load(PINIT_ONCE, PVOID, PVOID*) {
+     g_lastText = g_appliedText = *text;
+     g_fileValues = Parse(*text);
+     for (const auto& [id, value] : g_fileValues) {
++        if (Same(id, kCompareId)) continue;
+         // A value that can't be read leaves the default
+         if (const Key* const key = Find(id)) (void)key->read(g_settings, value);
+     }
+@@ -420,6 +426,18 @@ bool Save(std::string_view id, std::string_view text) {
+     return saved;
+ }
+ 
++void ResetCompare() {
++    if (!Managed()) return;
++    AcquireSRWLockExclusive(&g_fileLock);
++    for (const auto& [id, value] : g_fileValues) {
++        if (Same(id, kCompareId) && !Same(value, "Off")) {
++            (void)SaveToFile(kCompareId, "Off");
++            break;
++        }
++    }
++    ReleaseSRWLockExclusive(&g_fileLock);
++}
++
+ bool TakeSaved(std::string& id, std::string& text) {
+     AcquireSRWLockExclusive(&g_fileLock);
+     const bool any = !g_saved.empty();
+diff --git a/src/pulse/settings.h b/src/pulse/settings.h
+index 6167f81..ad87b54 100644
+--- a/src/pulse/settings.h
++++ b/src/pulse/settings.h
+@@ -15,6 +15,8 @@ namespace pulse {
+ 
+ enum class WindowMode { Fullscreen, Borderless, Windowed };
+ enum class VSync { GameDefault, Off, On };
++// How the picture is shown next to the game's own SDR one
++enum class Compare { Off, Split, Sdr };
+ enum class Prompts { Automatic, Controller, Keyboard };
+ enum class Voices { English, Japanese };
+ // Automatic is the language Steam has for the game
+@@ -46,6 +48,10 @@ struct Settings {
+     float hdrCrystalSparkle{0.0f};
+     float hdrHudStars{2.5f};
+     float hdrHudAccents{1.0f};
++    // Lift between black and picture white, 1 = off
++    float hdrMidTones{1.0f};
++    Compare hdrCompare{Compare::Off};  // off at every start, see ResetCompare
++    float hdrCompareWhite{300.0f};
+ 
+     WindowMode windowMode{WindowMode::Fullscreen};
+     Size windowSize{1920, 1080};
+@@ -101,6 +107,11 @@ bool Save(std::string_view id, std::string_view text);
+ // The next setting saved since the last call. False if there is none.
+ bool TakeSaved(std::string& id, std::string& text);
+ 
++// The compare view is for a look while playing. A start ignores what the file
++// says about it, and this writes Off there. Call it once, after OnChange.
++constexpr const char* kCompareId = "HDR.Compare";
++void ResetCompare();
++
+ using LiveIdFn = void (*)(void* context, const char* id);
+ void ForEachLiveId(LiveIdFn function, void* context);
+ 
+diff --git a/src/settings/default_config.cpp b/src/settings/default_config.cpp
+index 90fedcd..2250091 100644
+--- a/src/settings/default_config.cpp
++++ b/src/settings/default_config.cpp
+@@ -130,6 +130,8 @@ void AppendGraphics(std::string& output, game::Title title) {
+         AppendValue(output, "HdrSkyAndSun", value.hdrSkyAndSun);
+         AppendValue(output, "HdrHudStars", value.hdrHudStars);
+         AppendValue(output, "HdrHudAccents", value.hdrHudAccents);
++        AppendLine(output, "; Brightens the 3D picture between black and white, 1 (off) to 1.5");
++        AppendValue(output, "HdrMidTones", value.hdrMidTones);
+     }
+     AppendBoolean(output, "RoundMinimap", value.roundMinimap);
+     AppendValue(output, "MinimapScale", value.minimapScale);
+diff --git a/src/settings/graphics_settings.cpp b/src/settings/graphics_settings.cpp
+index 84f75e4..e25e51b 100644
+--- a/src/settings/graphics_settings.cpp
++++ b/src/settings/graphics_settings.cpp
+@@ -52,6 +52,9 @@ void ApplyLiveFields(GraphicsSettings& target,
+     target.hdrSkyAndSun = source.hdrSkyAndSun;
+     target.hdrHudStars = source.hdrHudStars;
+     target.hdrHudAccents = source.hdrHudAccents;
++    target.hdrMidTones = source.hdrMidTones;
++    target.hdrCompare = source.hdrCompare;
++    target.hdrCompareWhite = source.hdrCompareWhite;
+ }
+ 
+ void BuildPaths() {
+@@ -153,6 +156,8 @@ void Normalize(GraphicsSettings& value) {
+     keepWithin(value.hdrSkyAndSun, 0.0f, 0.0f, 3.0f);
+     keepWithin(value.hdrHudStars, 2.5f, 1.0f, 4.0f);
+     keepWithin(value.hdrHudAccents, 1.0f, 1.0f, 4.0f);
++    keepWithin(value.hdrMidTones, 1.0f, 1.0f, 1.5f);
++    keepWithin(value.hdrCompareWhite, 300.0f, 80.0f, 600.0f);
+ }
+ 
+ GraphicsSettings LoadSettings() {
+@@ -239,6 +244,8 @@ GraphicsSettings LoadSettings() {
+             g_configPath, L"Graphics", L"HdrHudStars", loaded.hdrHudStars);
+         loaded.hdrHudAccents = ini::ReadFloat(
+             g_configPath, L"Graphics", L"HdrHudAccents", loaded.hdrHudAccents);
++        loaded.hdrMidTones = ini::ReadFloat(
++            g_configPath, L"Graphics", L"HdrMidTones", loaded.hdrMidTones);
+     }
+     Normalize(loaded);
+     g_correctScreenSpaceAlignment.store(
+@@ -319,6 +326,7 @@ bool SaveConfig(const GraphicsSettings& value) {
+         AddSetting(entries, L"HdrSkyAndSun", value.hdrSkyAndSun);
+         AddSetting(entries, L"HdrHudStars", value.hdrHudStars);
+         AddSetting(entries, L"HdrHudAccents", value.hdrHudAccents);
++        AddSetting(entries, L"HdrMidTones", value.hdrMidTones);
+     }
+     AddSetting(entries, L"CenterHud", value.centerHud);
+     AddSetting(entries, L"RoundMinimap", value.roundMinimap);
+diff --git a/src/settings/graphics_settings.h b/src/settings/graphics_settings.h
+index e301ff0..c183f90 100644
+--- a/src/settings/graphics_settings.h
++++ b/src/settings/graphics_settings.h
+@@ -14,6 +14,9 @@ enum class DisplayMode : unsigned {
+     BorderlessFullscreen,
+ };
+ 
++// SDR is the game's own 8-bit picture, shown on the display in HDR mode
++enum class HdrCompare { Off, Split, Sdr };
++
+ struct GraphicsSettings {
+     bool overrideLauncherGraphics{true};
+     DisplayMode displayMode{DisplayMode::BorderlessFullscreen};
+@@ -49,6 +52,11 @@ struct GraphicsSettings {
+     // Parts of the HUD that shine: times its white, 1 = like the rest
+     float hdrHudStars{2.5f};
+     float hdrHudAccents{1.0f};
++    // Lift between black and paper white, 1 = none
++    float hdrMidTones{1.0f};
++    // Not in NovaFix.ini: only for a look while playing
++    HdrCompare hdrCompare{HdrCompare::Off};
++    float hdrCompareWhite{300.0f};
+ };
+ 
+ void SetGraphicsTitle(game::Title title);
+diff --git a/src/settings/input_settings.h b/src/settings/input_settings.h
+index 5b90c69..fab6761 100644
+--- a/src/settings/input_settings.h
++++ b/src/settings/input_settings.h
+@@ -34,6 +34,8 @@ struct InputSettings {
+     unsigned vibrationStrengthPercent{100};
+     OverlayHotkey overlayHotkey{OverlayHotkey::F10};
+     OverlayHotkey alternateOverlayHotkey{OverlayHotkey::Grave};
++    // Steps through the compare view. Only Pulse's settings turn it on
++    OverlayHotkey compareHotkey{OverlayHotkey::Disabled};
+     OverlayGamepadHotkey overlayGamepadHotkey{
+         OverlayGamepadHotkey::Both};
+     bool centerOverlayOnOpen{false};
+diff --git a/src/settings/pulse_source.cpp b/src/settings/pulse_source.cpp
+index 8536c4d..04efbe9 100644
+--- a/src/settings/pulse_source.cpp
++++ b/src/settings/pulse_source.cpp
+@@ -52,6 +52,13 @@ void Copy(GraphicsSettings& to, const pulse::Settings& from) {
+     to.hdrCrystalSparkle = from.hdrCrystalSparkle;
+     to.hdrHudStars = from.hdrHudStars;
+     to.hdrHudAccents = from.hdrHudAccents;
++    to.hdrMidTones = from.hdrMidTones;
++    switch (from.hdrCompare) {
++    case pulse::Compare::Off: to.hdrCompare = HdrCompare::Off; break;
++    case pulse::Compare::Split: to.hdrCompare = HdrCompare::Split; break;
++    case pulse::Compare::Sdr: to.hdrCompare = HdrCompare::Sdr; break;
++    }
++    to.hdrCompareWhite = from.hdrCompareWhite;
+ }
+ 
+ void Copy(PerformanceSettings& to, const pulse::Settings& from) {
+@@ -81,6 +88,8 @@ void Copy(InputSettings& to, const pulse::Settings& from) {
+     to.overlayHotkey =
+         from.inGameMenu ? OverlayHotkey::F10 : OverlayHotkey::Disabled;
+     to.alternateOverlayHotkey = OverlayHotkey::Disabled;
++    to.compareHotkey = from.inGameMenu && from.hdr
++        ? OverlayHotkey::F11 : OverlayHotkey::Disabled;
+     to.overlayGamepadHotkey = from.inGameMenu
+         ? OverlayGamepadHotkey::Both : OverlayGamepadHotkey::Disabled;
+     to.rememberOverlayState = false;
+@@ -144,6 +153,7 @@ void Start() {
+         LogInfo("The launcher's window is turned off from the next start on");
+     }
+     pulse::OnChange(&ApplyLive);
++    pulse::ResetCompare();
+     pulse::StartQuiverLink();
+ }
+ 
+diff --git a/tests/pulse/settings_test.cpp b/tests/pulse/settings_test.cpp
+index 1717d7a..627786b 100644
+--- a/tests/pulse/settings_test.cpp
++++ b/tests/pulse/settings_test.cpp
+@@ -85,7 +85,7 @@ DWORD WINAPI Listen(void*) {
+     if (!ConnectNamedPipe(g_pipe, &wait) && GetLastError() == ERROR_IO_PENDING) {
+         GetOverlappedResult(g_pipe, &wait, &count, TRUE);
+     }
+-    Say(R"({"t":"welcome","proto":3,"session":"s-test","profile":"p","caps":["options","metrics"],"values":{"HDR.Peak":{"text":"900","json":900}}})");
++    Say(R"({"t":"welcome","proto":3,"session":"s-test","profile":"p","caps":["options","metrics"],"values":{"HDR.Peak":{"text":"900","json":900},"HDR.Compare":{"text":"Split","json":"Split"}}})");
+     char bytes[8192];
+     for (;;) {
+         ResetEvent(wait.hEvent);
+@@ -101,7 +101,7 @@ DWORD WINAPI Listen(void*) {
+ constexpr char kFile[] =
+     "\xEF\xBB\xBF; a comment\r\n"
+     "[HDR]\r\nEnabled=on\r\nPictureWhite = 250\r\nHudWhite=9999\r\nPeak=1500\r\n"
+-    "HudStars=1\r\nHudAccents=0.5\r\n"
++    "HudStars=1\r\nHudAccents=0.5\r\nMidTones=1.2\r\nCompare=Split\r\nCompareWhite=200\r\n"
+     "[Screen]\r\nWindowMode=Windowed\r\nWindowSize=2560x1440\r\nMonitor=2\r\n"
+     "RenderSize=automatic\r\nFrameRateLimit=Off\r\nVSync=Nonsense\r\n"
+     "[Quality]\nAntiAliasing=8\nShadowDetail=1000\nTextureFiltering=0\n"
+@@ -119,6 +119,9 @@ void ReadsTheFile() {
+     CHECK(s.hdrPeak == 1500.0f);
+     CHECK(s.hdrHudStars == 1.0f);
+     CHECK(s.hdrHudAccents == 1.0f); // below 1: the default stays
++    CHECK(s.hdrMidTones == 1.2f);
++    CHECK(s.hdrCompare == pulse::Compare::Off); // never left from the last run
++    CHECK(s.hdrCompareWhite == 200.0f);
+     CHECK(s.windowMode == pulse::WindowMode::Windowed);
+     CHECK(s.windowSize.width == 2560u && s.windowSize.height == 1440u);
+     CHECK(s.monitor == 2u);
+@@ -138,6 +141,26 @@ void ReadsTheFile() {
+     CHECK(s.voices == pulse::Voices::Japanese);
+ }
+ 
++void ForgetsTheCompareView() {
++    const std::wstring path = g_folder + L"pulse.ini";
++    pulse::ResetCompare();
++    std::string expected = kFile;
++    expected.replace(expected.find("Compare=Split"), 13, "Compare=Off");
++    CHECK(Read(path) == expected);
++    std::string id, text;
++    CHECK(pulse::TakeSaved(id, text) && id == "HDR.Compare" && text == "Off");
++    pulse::ResetCompare();
++    CHECK(!pulse::TakeSaved(id, text)); // nothing left to do
++    CHECK(pulse::Set("HDR.Compare", "SDR") == pulse::Outcome::Applied);
++    CHECK(pulse::Current().hdrCompare == pulse::Compare::Sdr);
++    CHECK(pulse::Set("HDR.Compare", "split") == pulse::Outcome::Applied);
++    CHECK(pulse::Current().hdrCompare == pulse::Compare::Split);
++    CHECK(pulse::Set("HDR.Compare", "On") == pulse::Outcome::Invalid);
++    CHECK(pulse::Set("HDR.MidTones", "0.9") == pulse::Outcome::Invalid);
++    CHECK(pulse::Set("HDR.Compare", "Off") == pulse::Outcome::Applied);
++    pulse::Publish();
++}
++
+ void SetsOneValue() {
+     using pulse::Outcome;
+     CHECK(pulse::Set("HDR.HudWhite", "300") == Outcome::Applied);
+@@ -153,7 +176,7 @@ void SetsOneValue() {
+ 
+ void FollowsTheFile() {
+     const std::wstring path = g_folder + L"pulse.ini";
+-    std::string text = kFile;
++    std::string text = Read(path);
+     const auto change = [&](const char* from, const char* to) {
+         text.replace(text.find(from), std::strlen(from), to);
+     };
+@@ -307,6 +330,9 @@ void TalksToQuiver() {
+     CHECK(Heard("\"mod\":\"pulse\""));
+     CHECK(Heard("HDR.HudWhite"));
+     CHECK(Within(2000, [] { return pulse::Current().hdrPeak == 900.0f; }));
++    CHECK(pulse::Current().hdrCompare == pulse::Compare::Off); // from the last run
++    Say(R"({"t":"set","seq":6,"values":{"HDR.Compare":{"text":"Split","json":"Split"}}})");
++    CHECK(Within(2000, [] { return pulse::Current().hdrCompare == pulse::Compare::Split; }));
+     {
+         const std::lock_guard guard(g_receivedLock);
+         CHECK(g_received.find("\"HDR.Enabled\"") == std::string::npos);
+@@ -348,6 +374,7 @@ int main(int argc, char** argv) {
+     Write(g_folder + L"pulse.ini", kFile);
+     pulse::OnChange([](const pulse::Settings&) { ++g_notices; });
+     ReadsTheFile();
++    ForgetsTheCompareView();
+     SetsOneValue();
+     FollowsTheFile();
+     SurvivesReplacement();

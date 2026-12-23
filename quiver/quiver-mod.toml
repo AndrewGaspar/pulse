@@ -1,0 +1,14 @@
+id = "pulse"
+name = "Pulse"
+version = "0.3.0"
+kind = "mod"
+description = "HDR output and a HUD and menus kept in the centred 16:9 area, on top of NovaFix's ultrawide and high frame rate fixes. All settings are in Quiver, and the launcher's window is skipped."
+source = "https://github.com/AndrewGaspar/pulse"
+save_compatible = true
+games = ["steam:292120"]
+
+[launch]
+dll = { d3d9 = "n,b" }
+# Under Wine's Wayland driver, which HDR needs, the plain 32-bit mode reports no
+# video memory and the game refuses to start.
+env = { PROTON_USE_WOW64 = "1" }

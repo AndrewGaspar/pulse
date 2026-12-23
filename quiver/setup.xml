@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<SaveData xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <window_mode>0</window_mode>
+  <voice_mode>1</voice_mode>
+  <full_resolution>0</full_resolution>
+  <window_resolution>0</window_resolution>
+  <shadow_resolution>1</shadow_resolution>
+  <mass>1</mass>
+  <confirm_mode>true</confirm_mode>
+</SaveData>

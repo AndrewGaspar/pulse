@@ -1,0 +1,1707 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b2b617e..6a126e3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -55,6 +55,7 @@ set(NOVAFIX_SOURCES
+     src/d3d9/hdr/display_luminance.cpp
+     src/d3d9/hdr/hdr_pipeline.cpp
+     src/d3d9/hdr/hdr_shaders.cpp
++    src/d3d9/hdr/highlights.cpp
+     src/d3d9/shaders/shader_bytecode_identity.cpp
+     src/d3d9/shaders/shader_corrections.cpp
+     src/d3d9/presentation/presentation_router.cpp
+diff --git a/README.md b/README.md
+index 9472d38..f3cb080 100644
+--- a/README.md
++++ b/README.md
+@@ -119,6 +119,8 @@ PROTON_ENABLE_WAYLAND=1 PROTON_USE_WOW64=1 WINEDLLOVERRIDES="d3d9=n,b" %command%
+ 
+ Set `HdrPeak` to what your display can show in a small area. `HdrPaperWhite` and `HdrHudBrightness` set how bright normal white is in the 3D picture and in the HUD. All three can be changed while playing. If the display is in SDR mode or HDR is refused, the game runs as if `Hdr` was off, and the menu says why
+ 
++`HdrCrystalSparkle` and `HdrSkyAndSun` (0 to 3, off by default) add highlights the game never had: glints on crystal and ice, and a glow on bright sky and around the sun. They're a matter of taste, not recovered detail. 2 and 1.2 are good starting points. They get weaker by themselves when much of the picture is bright, because OLED displays dim then
++
+ 
+ 
+ 
+diff --git a/src/d3d9/hdr/bytecode/highlight_average.h b/src/d3d9/hdr/bytecode/highlight_average.h
+new file mode 100644
+index 0000000..d6d5389
+--- /dev/null
++++ b/src/d3d9/hdr/bytecode/highlight_average.h
+@@ -0,0 +1,43 @@
++#pragma once
++
++#include <windows.h>
++
++// Generated from ../highlight_average.hlsl by ../compile_shaders.sh; do not edit.
++namespace novafix::d3d9::hdr::bytecode {
++
++inline constexpr DWORD kHighlightAverage[] = {
++    0xffff0300, 0x05000051, 0xa00f0001, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0002, 0xc1000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0003, 0x3f800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0004, 0x3f000000, 0x3f000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0005, 0x3e000000, 0x3e000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0006, 0xbf000000, 0xbf000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0007, 0x3c800000, 0x3c800000, 0x3c800000,
++    0x3c800000, 0x05000030, 0xf00f0000, 0x000000ff, 0x00000000, 0x00000000,
++    0x00000000, 0x0200001f, 0x80000005, 0x90030000, 0x0200001f, 0x90000000,
++    0xa00f0800, 0x02000001, 0x800f0000, 0xa0e40001, 0x02000001, 0x80010001,
++    0xa0000001, 0x01000026, 0xf0e40000, 0x02000001, 0x80010003, 0x80000001,
++    0x03000002, 0x80010003, 0x80000003, 0xa0000002, 0x04000058, 0x80010003,
++    0x80000003, 0xa0000003, 0xa0000001, 0x02050029, 0x80000003, 0x81000003,
++    0x0000002c, 0x0000002a, 0x0000002b, 0x02000001, 0x80080001, 0xa0000001,
++    0x01000026, 0xf0e40000, 0x02000001, 0x80010003, 0x80ff0001, 0x03000002,
++    0x80010003, 0x80000003, 0xa0000002, 0x04000058, 0x80010003, 0x80000003,
++    0xa0000003, 0xa0000001, 0x02050029, 0x80000003, 0x81000003, 0x0000002c,
++    0x0000002a, 0x0000002b, 0x02000001, 0x80010003, 0x80ff0001, 0x02000001,
++    0x80020003, 0x80000001, 0x02000001, 0x80020001, 0x80000003, 0x02000001,
++    0x80040001, 0x80550003, 0x02000001, 0x80030003, 0x80590001, 0x03000002,
++    0x80030003, 0x80040003, 0xa0040004, 0x03000005, 0x80030003, 0x80040003,
++    0xa0040005, 0x03000002, 0x80030003, 0x80040003, 0xa0040006, 0x03000005,
++    0x80030003, 0x80040003, 0xa0040000, 0x03000002, 0x80030003, 0x90040000,
++    0x80040003, 0x02000001, 0x800f0002, 0xa0e40001, 0x02000001, 0x80030002,
++    0x80040003, 0x02000001, 0x800f0003, 0x80e40002, 0x0300005f, 0x800f0003,
++    0x80e40003, 0xa0e40800, 0x02000001, 0x800f0004, 0x80e40000, 0x03000002,
++    0x800f0003, 0x80e40004, 0x80e40003, 0x02000001, 0x800f0000, 0x80e40003,
++    0x02000001, 0x80010003, 0x80ff0001, 0x03000002, 0x80010003, 0x80000003,
++    0xa0000003, 0x02000001, 0x80080001, 0x80000003, 0x00000027, 0x02000001,
++    0x80010003, 0x80000001, 0x03000002, 0x80010003, 0x80000003, 0xa0000003,
++    0x02000001, 0x80010001, 0x80000003, 0x00000027, 0x03000005, 0x800f0800,
++    0x80e40000, 0xa0e40007, 0x0000ffff,
++};
++
++} // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/bytecode/highlight_composite.h b/src/d3d9/hdr/bytecode/highlight_composite.h
+new file mode 100644
+index 0000000..24484fa
+--- /dev/null
++++ b/src/d3d9/hdr/bytecode/highlight_composite.h
+@@ -0,0 +1,69 @@
++#pragma once
++
++#include <windows.h>
++
++// Generated from ../highlight_composite.hlsl by ../compile_shaders.sh; do not edit.
++namespace novafix::d3d9::hdr::bytecode {
++
++inline constexpr DWORD kHighlightComposite[] = {
++    0xffff0300, 0x05000051, 0xa00f0004, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0005, 0x3f800000, 0x3f800000, 0x3f800000,
++    0x00000000, 0x05000051, 0xa00f0006, 0x3f000000, 0x3f000000, 0x3f000000,
++    0x3f000000, 0x05000051, 0xa00f0007, 0x3e59b3d0, 0x3f371759, 0x3d93dd98,
++    0x00000000, 0x05000051, 0xa00f0008, 0x41800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0009, 0x3fb8aa3b, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000a, 0xbf19999a, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000b, 0x40200000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000c, 0xbf800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000d, 0xbf000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000e, 0x40000000, 0x00000000, 0x00000000,
++    0x00000000, 0x0200001f, 0x80000005, 0x90030000, 0x0200001f, 0x90000000,
++    0xa00f0801, 0x0200001f, 0x90000000, 0xa00f0802, 0x0200001f, 0x90000000,
++    0xa00f0803, 0x0200001f, 0x90000000, 0xa00f0804, 0x0200001f, 0x90000000,
++    0xa00f0805, 0x0200001f, 0x90000000, 0xa00f0806, 0x0200001f, 0x90000000,
++    0xa00f0807, 0x0200001f, 0x90000000, 0xa00f0800, 0x03000042, 0x800f0000,
++    0x90040000, 0xa0e40801, 0x03000042, 0x800f0001, 0x90040000, 0xa0e40802,
++    0x03000002, 0x800f0000, 0x80e40000, 0x80e40001, 0x03000042, 0x800f0001,
++    0x90040000, 0xa0e40803, 0x03000002, 0x800f0000, 0x80e40000, 0x80e40001,
++    0x03000042, 0x800f0001, 0x90040000, 0xa0e40804, 0x03000002, 0x800f0000,
++    0x80e40000, 0x80e40001, 0x03000042, 0x800f0001, 0x90040000, 0xa0e40805,
++    0x03000002, 0x800f0000, 0x80e40000, 0x80e40001, 0x03000042, 0x800f0001,
++    0x90040000, 0xa0e40806, 0x03000002, 0x800f0000, 0x80e40000, 0x80e40001,
++    0x03000005, 0x800f0000, 0x80e40000, 0xa0000001, 0x02000001, 0x801f0000,
++    0x80e40000, 0x03000042, 0x800f0001, 0x90040000, 0xa0e40800, 0x03000005,
++    0x80070002, 0x80240001, 0xa0000000, 0x0300000b, 0x80070002, 0x80240002,
++    0xa0240004, 0x02000001, 0x80170003, 0x80240002, 0x03000002, 0x80070003,
++    0x81240003, 0xa0240005, 0x03000005, 0x80070000, 0x80240000, 0x80240003,
++    0x03000002, 0x80070000, 0x80240002, 0x80240000, 0x03000042, 0x800f0003,
++    0xa0e40006, 0xa0e40807, 0x03000008, 0x80080000, 0x80240002, 0xa0240007,
++    0x03000002, 0x80030002, 0x90040000, 0xa1040003, 0x02000001, 0x80040002,
++    0xa0aa0003, 0x02000001, 0x80080002, 0xa0000005, 0x03000005, 0x80030002,
++    0x80040002, 0x80ae0002, 0x0400005a, 0x80010002, 0x80040002, 0x80040002,
++    0xa0000004, 0x03000005, 0x80010002, 0x81000002, 0xa0000008, 0x03000005,
++    0x80010002, 0x80000002, 0xa0000009, 0x0200000e, 0x80010002, 0x80000002,
++    0x03000005, 0x80020002, 0x80aa0003, 0xa0ff0002, 0x02000001, 0x80120002,
++    0x80550002, 0x03000005, 0x800c0002, 0xa0800002, 0x80550002, 0x03000005,
++    0x80010004, 0xa0550002, 0x80000002, 0x03000002, 0x80020004, 0x81550002,
++    0xa0000005, 0x03000005, 0x80010002, 0x80000002, 0x80550004, 0x03000002,
++    0x80010002, 0x80550002, 0x80000002, 0x03000005, 0x80010002, 0x80000004,
++    0x80000002, 0x03000002, 0x80010002, 0x80aa0002, 0x80000002, 0x03000002,
++    0x80020002, 0x80ff0000, 0xa000000a, 0x03000005, 0x80020002, 0x80550002,
++    0xa000000b, 0x02000001, 0x80120002, 0x80550002, 0x02000001, 0x80110004,
++    0x81ff0001, 0x03000005, 0x80010004, 0x80000004, 0x80550002, 0x03000005,
++    0x80020002, 0x80000004, 0x80550002, 0x03000005, 0x80010002, 0x80000002,
++    0x80550002, 0x03000002, 0x80020002, 0x80ff0001, 0xa000000c, 0x02000001,
++    0x80120002, 0x80550002, 0x03000002, 0x80080000, 0x80ff0000, 0xa000000d,
++    0x03000005, 0x80080000, 0x80ff0000, 0xa000000e, 0x02000001, 0x80180000,
++    0x80ff0000, 0x03000005, 0x80080000, 0x80550002, 0x80ff0000, 0x03000005,
++    0x80080000, 0x80ff0002, 0x80ff0000, 0x03000002, 0x80080000, 0x80000002,
++    0x80ff0000, 0x04000058, 0x80010002, 0x80ff0001, 0xa0000004, 0xa0000005,
++    0x03000002, 0x80020002, 0x81ff0001, 0xa0000005, 0x04000058, 0x80020002,
++    0x80550002, 0xa0000004, 0xa0000005, 0x0300000b, 0x80010002, 0x80000002,
++    0x80550002, 0x04000058, 0x80010001, 0x81000002, 0x80ff0001, 0xa0000005,
++    0x03000005, 0x80080000, 0x80ff0000, 0x80ff0003, 0x03000002, 0x80080000,
++    0x80ff0000, 0xa0000005, 0x03000005, 0x80070000, 0x80240000, 0x80ff0000,
++    0x02000001, 0x80080000, 0x80000001, 0x02000001, 0x800f0800, 0x80e40000,
++    0x0000ffff,
++};
++
++} // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/bytecode/highlight_limits.h b/src/d3d9/hdr/bytecode/highlight_limits.h
+new file mode 100644
+index 0000000..6d76817
+--- /dev/null
++++ b/src/d3d9/hdr/bytecode/highlight_limits.h
+@@ -0,0 +1,61 @@
++#pragma once
++
++#include <windows.h>
++
++// Generated from ../highlight_limits.hlsl by ../compile_shaders.sh; do not edit.
++namespace novafix::d3d9::hdr::bytecode {
++
++inline constexpr DWORD kHighlightLimits[] = {
++    0xffff0300, 0x05000051, 0xa00f0001, 0x3f000000, 0x3f000000, 0x3f000000,
++    0x3f000000, 0x05000051, 0xa00f0002, 0xbf800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0003, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0004, 0x3f800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0005, 0xbca3d70a, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0006, 0xbdcccccd, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0007, 0x41480000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0008, 0xc4098000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0009, 0x447a0000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000a, 0xbe800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000b, 0x40d55555, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000c, 0xc2ac0000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000d, 0x43e10000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000e, 0x3faaaaab, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000f, 0xc2dc0000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0010, 0x43b60000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0011, 0x437e0000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0012, 0x3bac7692, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0013, 0x3ee8ba2e, 0x00000000, 0x00000000,
++    0x00000000, 0x0200001f, 0x90000000, 0xa00f0800, 0x0200001f, 0x90000000,
++    0xa00f0801, 0x03000042, 0x800f0000, 0xa0e40001, 0xa0e40800, 0x03000042,
++    0x800f0001, 0xa0e40001, 0xa0e40801, 0x03000002, 0x80010002, 0xa0aa0000,
++    0xa0000002, 0x04000058, 0x80010002, 0x80000002, 0xa0000003, 0xa0000004,
++    0x03000002, 0x80060002, 0x80100000, 0x81100001, 0x03000005, 0x80060002,
++    0xa0aa0000, 0x80240002, 0x03000002, 0x80030001, 0x80040001, 0x80590002,
++    0x0300000b, 0x80030001, 0x80040000, 0x80040001, 0x04000058, 0x80030000,
++    0x81000002, 0x80040000, 0x80040001, 0x03000002, 0x80040000, 0x80000000,
++    0xa0000005, 0x04000058, 0x80080000, 0x80aa0000, 0xa0000003, 0xa0000004,
++    0x03000002, 0x80010001, 0x80000000, 0xa0000006, 0x04000058, 0x80020001,
++    0x80000001, 0xa0000003, 0xa0000004, 0x03000005, 0x80040000, 0x80aa0000,
++    0xa0000007, 0x03000005, 0x80040000, 0x80aa0000, 0xa0000008, 0x03000002,
++    0x80040000, 0x80aa0000, 0xa0000009, 0x03000002, 0x80040001, 0x80000000,
++    0xa000000a, 0x04000058, 0x80080001, 0x80aa0001, 0xa0000003, 0xa0000004,
++    0x03000005, 0x80010001, 0x80000001, 0xa000000b, 0x03000005, 0x80010001,
++    0x80000001, 0xa000000c, 0x03000002, 0x80010001, 0x80000001, 0xa000000d,
++    0x03000005, 0x80040001, 0x80aa0001, 0xa000000e, 0x02000001, 0x80140001,
++    0x80aa0001, 0x03000005, 0x80040001, 0x80aa0001, 0xa000000f, 0x03000002,
++    0x80040001, 0x80aa0001, 0xa0000010, 0x04000058, 0x80010001, 0x81ff0001,
++    0x80aa0001, 0x80000001, 0x04000058, 0x80040000, 0x81550001, 0x80000001,
++    0x80aa0000, 0x04000058, 0x80040000, 0x81ff0000, 0x80aa0000, 0xa0000009,
++    0x0300000a, 0x80040000, 0x80aa0000, 0xa0550000, 0x02000006, 0x80080000,
++    0xa0000000, 0x03000005, 0x80040000, 0x80aa0000, 0x80ff0000, 0x0300000b,
++    0x80040000, 0x80aa0000, 0xa0000004, 0x03000005, 0x80080000, 0x80550000,
++    0xa0000000, 0x03000002, 0x80080000, 0x81ff0000, 0xa0000011, 0x03000005,
++    0x80080000, 0x80ff0000, 0xa0000012, 0x02000001, 0x80180000, 0x80ff0000,
++    0x0200000f, 0x80040000, 0x80aa0000, 0x03000005, 0x80040000, 0x80aa0000,
++    0xa0000013, 0x0200000e, 0x80040000, 0x80aa0000, 0x03000002, 0x80040000,
++    0x80aa0000, 0xa0000002, 0x02000001, 0x80030001, 0x80040000, 0x02000001,
++    0x80040001, 0x80aa0000, 0x02000001, 0x80080001, 0x80ff0000, 0x02000001,
++    0x800f0800, 0x80e40001, 0x0000ffff,
++};
++
++} // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/bytecode/highlight_meter.h b/src/d3d9/hdr/bytecode/highlight_meter.h
+new file mode 100644
+index 0000000..cbd1b8c
+--- /dev/null
++++ b/src/d3d9/hdr/bytecode/highlight_meter.h
+@@ -0,0 +1,67 @@
++#pragma once
++
++#include <windows.h>
++
++// Generated from ../highlight_meter.hlsl by ../compile_shaders.sh; do not edit.
++namespace novafix::d3d9::hdr::bytecode {
++
++inline constexpr DWORD kHighlightMeter[] = {
++    0xffff0300, 0x05000051, 0xa00f0001, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0002, 0xc0800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0003, 0x3f800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0004, 0x3f000000, 0x3f000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0005, 0x3e800000, 0x3e800000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0006, 0xbf000000, 0xbf000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0007, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0008, 0x3e59b3d0, 0x3f371759, 0x3d93dd98,
++    0x00000000, 0x05000051, 0xa00f0009, 0xbf19999a, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000a, 0x40200000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000b, 0xbf800000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000c, 0x40000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000d, 0x400ccccd, 0x400ccccd, 0x400ccccd,
++    0x00000000, 0x05000051, 0xa00f000e, 0x3d800000, 0x3d800000, 0x00000000,
++    0x00000000, 0x05000030, 0xf00f0000, 0x000000ff, 0x00000000, 0x00000000,
++    0x00000000, 0x0200001f, 0x80000005, 0x90030000, 0x0200001f, 0x90000000,
++    0xa00f0800, 0x02000001, 0x80030000, 0xa0040001, 0x02000001, 0x80040000,
++    0xa0000001, 0x01000026, 0xf0e40000, 0x02000001, 0x80080001, 0x80aa0000,
++    0x03000002, 0x80080001, 0x80ff0001, 0xa0000002, 0x04000058, 0x80080001,
++    0x80ff0001, 0xa0000003, 0xa0000001, 0x02050029, 0x80ff0001, 0x81ff0001,
++    0x0000002c, 0x0000002a, 0x0000002b, 0x02000001, 0x80080000, 0xa0000001,
++    0x01000026, 0xf0e40000, 0x02000001, 0x80080001, 0x80ff0000, 0x03000002,
++    0x80080001, 0x80ff0001, 0xa0000002, 0x04000058, 0x80080001, 0x80ff0001,
++    0xa0000003, 0xa0000001, 0x02050029, 0x80ff0001, 0x81ff0001, 0x0000002c,
++    0x0000002a, 0x0000002b, 0x02000001, 0x80080001, 0x80ff0000, 0x02000001,
++    0x80080002, 0x80aa0000, 0x02000001, 0x80010004, 0x80ff0001, 0x02000001,
++    0x80020004, 0x80ff0002, 0x02000001, 0x800c0004, 0x80400004, 0x03000002,
++    0x800c0004, 0x80e00004, 0xa0400004, 0x03000005, 0x800c0004, 0x80e00004,
++    0xa0400005, 0x03000002, 0x800c0004, 0x80e00004, 0xa0400006, 0x03000005,
++    0x800c0004, 0x80e00004, 0xa0400000, 0x03000002, 0x800c0004, 0x90400000,
++    0x80e00004, 0x02000001, 0x800f0003, 0xa0e40007, 0x02000001, 0x80030003,
++    0x80ae0004, 0x02000001, 0x800f0005, 0x80e40003, 0x0300005f, 0x800f0005,
++    0x80e40005, 0xa0e40800, 0x03000005, 0x80070006, 0x80240005, 0xa0aa0000,
++    0x0300000b, 0x80070006, 0x80240006, 0xa0240007, 0x03000008, 0x80080001,
++    0x80240006, 0xa0240008, 0x03000002, 0x80080002, 0x80ff0001, 0xa0000009,
++    0x03000005, 0x80080002, 0x80ff0002, 0xa000000a, 0x02000001, 0x80180002,
++    0x80ff0002, 0x02000001, 0x80140004, 0x81ff0005, 0x03000005, 0x80040004,
++    0x80aa0004, 0x80ff0002, 0x03000005, 0x80080002, 0x80aa0004, 0x80ff0002,
++    0x03000002, 0x80040004, 0x80ff0005, 0xa000000b, 0x02000001, 0x80140004,
++    0x80aa0004, 0x03000002, 0x80080001, 0x80ff0001, 0xa0000006, 0x03000005,
++    0x80080001, 0x80ff0001, 0xa000000c, 0x02000001, 0x80180001, 0x80ff0001,
++    0x03000005, 0x80080001, 0x80aa0004, 0x80ff0001, 0x03000002, 0x80080001,
++    0x80ff0002, 0x80ff0001, 0x02000001, 0x800c0004, 0x80400000, 0x03000002,
++    0x80080001, 0x80aa0004, 0x80ff0001, 0x02000001, 0x80010000, 0x80ff0001,
++    0x0200000f, 0x80010002, 0x80000006, 0x0200000f, 0x80020002, 0x80550006,
++    0x0200000f, 0x80040002, 0x80aa0006, 0x03000005, 0x80070005, 0x80240002,
++    0xa024000d, 0x0200000e, 0x80010001, 0x80000005, 0x0200000e, 0x80020001,
++    0x80550005, 0x0200000e, 0x80040001, 0x80aa0005, 0x03000008, 0x80080001,
++    0x80240001, 0xa0240008, 0x02000001, 0x800c0004, 0x80400000, 0x03000002,
++    0x80080001, 0x80ff0004, 0x80ff0001, 0x02000001, 0x80020000, 0x80ff0001,
++    0x02000001, 0x80080001, 0x80ff0000, 0x03000002, 0x80080001, 0x80ff0001,
++    0xa0000003, 0x02000001, 0x80080000, 0x80ff0001, 0x00000027, 0x02000001,
++    0x80080001, 0x80aa0000, 0x03000002, 0x80080001, 0x80ff0001, 0xa0000003,
++    0x02000001, 0x80040000, 0x80ff0001, 0x00000027, 0x03000005, 0x80030000,
++    0x80040000, 0xa004000e, 0x02000001, 0x80040000, 0xa0000001, 0x02000001,
++    0x80080000, 0xa0000003, 0x02000001, 0x800f0800, 0x80e40000, 0x0000ffff,
++};
++
++} // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/compile_shader.c b/src/d3d9/hdr/compile_shader.c
+index 7f96a7e..bc094d1 100644
+--- a/src/d3d9/hdr/compile_shader.c
++++ b/src/d3d9/hdr/compile_shader.c
+@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
+     const size_t size = fread(source, 1, sizeof(source), input);
+     fclose(input);
+     const HRESULT result = D3DCompile(
+-        source, size, path, NULL, NULL, "main", "ps_3_0",
++        source, size, path, NULL, D3D_COMPILE_STANDARD_FILE_INCLUDE, "main", "ps_3_0",
+         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &messages);
+     if (messages) {
+         fprintf(stderr, "%s", (char*)messages->lpVtbl->GetBufferPointer(messages));
+diff --git a/src/d3d9/hdr/hdr_pipeline.cpp b/src/d3d9/hdr/hdr_pipeline.cpp
+index 2085bf0..4ee2865 100644
+--- a/src/d3d9/hdr/hdr_pipeline.cpp
++++ b/src/d3d9/hdr/hdr_pipeline.cpp
+@@ -2,12 +2,17 @@
+ 
+ #include "compat/compatibility.h"
+ #include "compat/platform.h"
++#include "d3d9/hdr/bytecode/highlight_average.h"
++#include "d3d9/hdr/bytecode/highlight_composite.h"
++#include "d3d9/hdr/bytecode/highlight_limits.h"
++#include "d3d9/hdr/bytecode/highlight_meter.h"
+ #include "d3d9/hdr/bytecode/one.h"
+ #include "d3d9/hdr/bytecode/output.h"
+ #include "d3d9/hdr/bytecode/picture_copy.h"
+ #include "d3d9/hdr/bytecode/zero.h"
+ #include "d3d9/hdr/display_luminance.h"
+ #include "d3d9/hdr/hdr_shaders.h"
++#include "d3d9/hdr/highlights.h"
+ #include "diagnostics/log.h"
+ #include "game/core/game_profile.h"
+ #include "patch/memory_access.h"
+@@ -75,7 +80,7 @@ enum Slot : std::size_t {
+     kDrawIndexedPrimitive = 82, kDrawPrimitiveUp = 83,
+     kDrawIndexedPrimitiveUp = 84, kSetFvf = 89, kSetVertexShader = 92,
+     kCreatePixelShader = 106, kSetPixelShader = 107, kGetPixelShader = 108,
+-    kSetPixelShaderConstantF = 109, kSlotCount = 119,
++    kSetPixelShaderConstantF = 109, kGetPixelShaderConstantF = 110, kSlotCount = 119,
+ };
+ 
+ void** g_table{};
+@@ -112,6 +117,13 @@ struct Objects {
+     IDirect3DPixelShader9* outputShader{};
+     IDirect3DPixelShader9* zeroShader{};
+     IDirect3DPixelShader9* oneShader{};
++    // Highlight boost, only while one is on
++    std::array<IDirect3DTexture9*, 3> meter{};  // the picture's averages, down to 1x1
++    std::array<IDirect3DTexture9*, 2> limits{}; // this frame's and the last one's
++    IDirect3DPixelShader9* meterShader{};
++    IDirect3DPixelShader9* averageShader{};
++    IDirect3DPixelShader9* limitsShader{};
++    IDirect3DPixelShader9* boostShader{};
+ } g_objects;
+ 
+ ULONG OwnedReferences() {
+@@ -124,10 +136,19 @@ ULONG OwnedReferences() {
+           static_cast<const void*>(g_objects.copyShader),
+           static_cast<const void*>(g_objects.outputShader),
+           static_cast<const void*>(g_objects.zeroShader),
+-          static_cast<const void*>(g_objects.oneShader)}) {
++          static_cast<const void*>(g_objects.oneShader),
++          static_cast<const void*>(g_objects.meter[0]),
++          static_cast<const void*>(g_objects.meter[1]),
++          static_cast<const void*>(g_objects.meter[2]),
++          static_cast<const void*>(g_objects.limits[0]),
++          static_cast<const void*>(g_objects.limits[1]),
++          static_cast<const void*>(g_objects.meterShader),
++          static_cast<const void*>(g_objects.averageShader),
++          static_cast<const void*>(g_objects.limitsShader),
++          static_cast<const void*>(g_objects.boostShader)}) {
+         count += object != nullptr;
+     }
+-    return count;
++    return count + highlights::OwnedReferences();
+ }
+ 
+ void ReleaseObjects() {
+@@ -139,6 +160,13 @@ void ReleaseObjects() {
+     Release(g_objects.outputShader);
+     Release(g_objects.zeroShader);
+     Release(g_objects.oneShader);
++    for (IDirect3DTexture9*& texture : g_objects.meter) Release(texture);
++    for (IDirect3DTexture9*& texture : g_objects.limits) Release(texture);
++    Release(g_objects.meterShader);
++    Release(g_objects.averageShader);
++    Release(g_objects.limitsShader);
++    Release(g_objects.boostShader);
++    highlights::ReleaseMarked();
+ }
+ 
+ // The game makes its presentation-side targets first, then the screen-size R32F
+@@ -160,6 +188,7 @@ bool g_targetIsHudSurface{};
+ bool g_targetIsHud{}; // and there is a picture under it
+ bool g_targetIsFp16{};
+ bool g_overlayRedirected{};
++bool g_boostDone{}; // this frame's scene is complete, no more marks
+ thread_local bool g_internal{}; // our own draws
+ 
+ struct BlendStates {
+@@ -331,8 +360,9 @@ IDirect3DTexture9* TextureOf(IDirect3DSurface9* surface) {
+ // Draws one full-target triangle strip and puts every state back.
+ bool DrawQuad(IDirect3DDevice9* device, IDirect3DSurface9* target,
+               IDirect3DPixelShader9* shader,
+-              std::span<IDirect3DTexture9* const> textures,
+-              std::span<const float> constants) {
++              std::span<IDirect3DBaseTexture9* const> textures,
++              std::span<const float> constants,
++              D3DTEXTUREFILTERTYPE filter = D3DTEXF_POINT) {
+     D3DSURFACE_DESC description{};
+     if (!shader || !Describe(target, description)) return false;
+     if (!g_objects.state) {
+@@ -359,10 +389,9 @@ bool DrawQuad(IDirect3DDevice9* device, IDirect3DSurface9* target,
+         {D3DRS_COLORWRITEENABLE, kAllChannels}};
+     for (const auto& [state, value] : kStates) WriteState(device, state, value);
+     for (DWORD i = 0; i < textures.size(); ++i) {
+-        Raw(device, kSetTexture, i,
+-            static_cast<IDirect3DBaseTexture9*>(textures[i]));
+-        constexpr std::pair<D3DSAMPLERSTATETYPE, DWORD> kSampler[]{
+-            {D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MAGFILTER, D3DTEXF_POINT},
++        Raw(device, kSetTexture, i, textures[i]);
++        const std::pair<D3DSAMPLERSTATETYPE, DWORD> kSampler[]{
++            {D3DSAMP_MINFILTER, filter}, {D3DSAMP_MAGFILTER, filter},
+             {D3DSAMP_MIPFILTER, D3DTEXF_NONE},  {D3DSAMP_SRGBTEXTURE, FALSE},
+             {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP},
+             {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}};
+@@ -423,7 +452,7 @@ bool BeginHud(IDirect3DDevice9* device, IDirect3DSurface9* source,
+         Release(surface);
+         if (FAILED(result)) return false;
+     }
+-    IDirect3DTexture9* const textures[]{picture};
++    IDirect3DBaseTexture9* const textures[]{picture};
+     if (!DrawQuad(device, hud, copy, textures, {})) return false;
+     g_hudSurface = hud;
+     g_hasPicture = true;
+@@ -447,7 +476,7 @@ bool MergeLayers(IDirect3DDevice9* device, IDirect3DSurface9* hud,
+         merged->GetSurfaceLevel(0, &surface);
+         const float constants[]{
+             1, 1, HudGain(settings::Active()), 1, kEncodeNothing, 0, 0, 0};
+-        IDirect3DTexture9* const layers[]{ui, g_objects.picture};
++        IDirect3DBaseTexture9* const layers[]{ui, g_objects.picture};
+         drawn = DrawQuad(device, surface,
+                          Shader(device, g_objects.outputShader, bytecode::kOutput),
+                          layers, constants);
+@@ -561,7 +590,7 @@ void Present(IDirect3DDevice9* device) {
+     const float constants[]{
+         paper, settings.hdrPeak / kScRgbNits, HudGain(settings), layered ? 1.0f : 0.0f,
+         g_status == Status::Hdr ? kEncodeScRgb : kEncodeSdr, 0, 0, 0};
+-    IDirect3DTexture9* const textures[]{
++    IDirect3DBaseTexture9* const textures[]{
+         ui, layered ? g_objects.picture : nullptr};
+     if (ui) {
+         (void)DrawQuad(device, backBuffer,
+@@ -712,14 +741,19 @@ HRESULT STDMETHODCALLTYPE CreatePixelShaderHook(
+         return Raw(self, kCreatePixelShader, function, output);
+     }
+     const std::vector<DWORD> replacement = shaders::Replacement(function);
++    HRESULT result = E_FAIL;
+     if (!replacement.empty()) {
+-        const HRESULT result = Raw(
+-            self, kCreatePixelShader, replacement.data(), output);
+-        if (SUCCEEDED(result)) return result;
+-        LogWarning("HDR: adjusted shader rejected: 0x%08lX",
+-                   static_cast<unsigned long>(result));
++        result = Raw(self, kCreatePixelShader, replacement.data(), output);
++        if (FAILED(result)) {
++            LogWarning("HDR: adjusted shader rejected: 0x%08lX",
++                       static_cast<unsigned long>(result));
++        }
+     }
+-    return Raw(self, kCreatePixelShader, function, output);
++    if (FAILED(result)) {
++        result = Raw(self, kCreatePixelShader, function, output);
++    }
++    if (SUCCEEDED(result) && output) highlights::OnShaderCreated(*output, function);
++    return result;
+ }
+ 
+ // Draws again with one of our shaders, changing only `state`.
+@@ -814,22 +848,240 @@ bool DrawPicture(IDirect3DDevice9* device, const Draw& draw, HRESULT& result) {
+     return ready;
+ }
+ 
++// A draw into the FP16 picture.
++template <typename Draw>
++HRESULT DrawPicturePass(IDirect3DDevice9* device, const Draw& draw) {
++    const HRESULT result = draw();
++    // Unlike 8 bits, FP16 keeps what a subtraction leaves below zero
++    if (g_blend.enable && (g_blend.operation == D3DBLENDOP_REVSUBTRACT ||
++                           g_blend.operation == D3DBLENDOP_SUBTRACT)) {
++        g_internal = true;
++        Redraw(device, Shader(device, g_objects.zeroShader, bytecode::kZero),
++               D3DRS_BLENDOP, D3DBLENDOP_MAX, g_blend.operation, draw);
++        g_internal = false;
++    }
++    return result;
++}
++
++// ---- Highlight boost (highlights.h) ----
++
++highlights::Shader* BoundShader(IDirect3DDevice9* device,
++                                IDirect3DPixelShader9*& bound) {
++    Raw(device, kGetPixelShader, &bound);
++    return bound ? highlights::Find(bound) : nullptr;
++}
++
++// The game works out the sun's place on the screen for its sun shafts.
++void ObserveSun(IDirect3DDevice9* device) {
++    IDirect3DPixelShader9* bound{};
++    const highlights::Shader* const known = BoundShader(device, bound);
++    if (known && known->role == highlights::Role::SunMask) {
++        constexpr UINT kSunPosition = 2u;
++        std::array<float, 4> position{};
++        Raw(device, kGetPixelShaderConstantF, kSunPosition, position.data(), 1u);
++        highlights::SetSun(position[0], position[1]);
++    }
++    Release(bound);
++}
++
++bool DrawInto(IDirect3DDevice9* device, IDirect3DTexture9* target,
++              IDirect3DPixelShader9* shader,
++              std::span<IDirect3DBaseTexture9* const> textures,
++              std::span<const float> constants,
++              D3DTEXTUREFILTERTYPE filter = D3DTEXF_POINT) {
++    if (!target) return false;
++    IDirect3DSurface9* surface{};
++    target->GetSurfaceLevel(0, &surface);
++    const bool drawn = DrawQuad(device, surface, shader, textures, constants, filter);
++    Release(surface);
++    return drawn;
++}
++
++// How much of the scene is boosted and how bright it is, as limits in
++// g_objects.limits[0].
++bool MeasureBoost(IDirect3DDevice9* device, IDirect3DBaseTexture9* scene,
++                  float colorScale, const highlights::Boost& boost) {
++    // Each step averages everything the one before holds
++    constexpr std::pair<UINT, UINT> kSizes[]{{256u, 64u}, {16u, 4u}, {1u, 1u}};
++    for (std::size_t i = 0; i < std::size(kSizes); ++i) {
++        const auto [width, height] = kSizes[i];
++        const float cell[]{1.0f / static_cast<float>(width),
++                           1.0f / static_cast<float>(height), colorScale, 0};
++        IDirect3DTexture9* const target =
++            Fp16Texture(device, g_objects.meter[i], width, height);
++        bool drawn = false;
++        if (i == 0u) {
++            IDirect3DBaseTexture9* const sources[]{scene};
++            drawn = DrawInto(device, target,
++                             Shader(device, g_objects.meterShader,
++                                    bytecode::kHighlightMeter), sources, cell);
++        } else {
++            IDirect3DBaseTexture9* const sources[]{g_objects.meter[i - 1u]};
++            drawn = DrawInto(device, target,
++                             Shader(device, g_objects.averageShader,
++                                    bytecode::kHighlightAverage), sources, cell,
++                             D3DTEXF_LINEAR);
++        }
++        if (!drawn) return false;
++    }
++    std::swap(g_objects.limits[0], g_objects.limits[1]);
++    const bool first = !g_objects.limits[1];
++    const settings::GraphicsSettings settings = settings::Active();
++    const float display[]{settings.hdrPaperWhite, settings.hdrPeak,
++                          first ? 1.0f : boost.release, 0};
++    IDirect3DBaseTexture9* const sources[]{g_objects.meter.back(),
++                                           g_objects.limits[1]};
++    return DrawInto(device, Fp16Texture(device, g_objects.limits[0], 1u, 1u),
++                    Shader(device, g_objects.limitsShader,
++                           bytecode::kHighlightLimits), sources, display);
++}
++
++// The game's bloom composite, with our shader and its inputs in place.
++template <typename Draw>
++bool DrawBoostedComposite(IDirect3DDevice9* device,
++                          IDirect3DPixelShader9* bound, const Draw& draw,
++                          HRESULT& result) {
++    const highlights::Boost boost = highlights::CurrentBoost();
++    IDirect3DPixelShader9* const shader = Shader(
++        device, g_objects.boostShader, bytecode::kHighlightComposite);
++    std::array<float, 4> colorScale{};
++    Raw(device, kGetPixelShaderConstantF, 0u, colorScale.data(), 1u);
++    IDirect3DBaseTexture9* scene{};
++    Raw(device, kGetTexture, DWORD{0}, &scene);
++    const bool ready = shader && scene &&
++        MeasureBoost(device, scene, colorScale[0], boost);
++    Release(scene);
++    if (!ready) return false;
++
++    constexpr DWORD kStage = 7u;
++    constexpr UINT kFirstConstant = 2u;
++    IDirect3DBaseTexture9* oldTexture{};
++    Raw(device, kGetTexture, kStage, &oldTexture);
++    // A single texel: any filter and address mode reads the same
++    Raw(device, kSetTexture, kStage,
++        static_cast<IDirect3DBaseTexture9*>(g_objects.limits[0]));
++    const float constants[]{
++        boost.sky, boost.aroundSun, boost.sparkle, boost.inverseMost,
++        boost.sunX, boost.sunY,
++        static_cast<float>(g_sceneWidth) / static_cast<float>(g_sceneHeight), 0};
++    std::array<float, std::size(constants)> oldConstants{};
++    Raw(device, kGetPixelShaderConstantF, kFirstConstant, oldConstants.data(), 2u);
++    Raw(device, kSetPixelShaderConstantF, kFirstConstant,
++        static_cast<const float*>(constants), 2u);
++    Raw(device, kSetPixelShader, shader);
++
++    result = draw();
++
++    Raw(device, kSetPixelShader, bound);
++    Raw(device, kSetPixelShaderConstantF, kFirstConstant,
++        static_cast<const float*>(oldConstants.data()), 2u);
++    Raw(device, kSetTexture, kStage, oldTexture);
++    Release(oldTexture);
++    return true;
++}
++
++// Whether the material's texture is a sky's: 2048, or 1024 for a cloud layer
++// over it, and without smaller levels. Distant ground is drawn the same way with
++// textures as large, but comes near enough to need those.
++bool HasSkyTexture(IDirect3DDevice9* device, const highlights::Shader& known) {
++    IDirect3DBaseTexture9* texture{};
++    Raw(device, kGetTexture, known.sampler, &texture);
++    D3DSURFACE_DESC description{};
++    const bool sky = texture && texture->GetType() == D3DRTYPE_TEXTURE &&
++        texture->GetLevelCount() == 1 &&
++        SUCCEEDED(static_cast<IDirect3DTexture9*>(texture)->GetLevelDesc(
++            0, &description)) &&
++        description.Width >= (g_blend.enable ? 1024u : 2048u);
++    Release(texture);
++    return sky;
++}
++
++// The shader to draw this with so that it leaves its mark, or null.
++IDirect3DPixelShader9* MarkedShader(IDirect3DDevice9* device,
++                                    IDirect3DPixelShader9* bound,
++                                    highlights::Shader& known) {
++    using highlights::Role;
++    if (!highlights::Marks(known.role) || g_blend.enable) return nullptr;
++    float cutOff = -1.0f;
++    if (known.role != Role::GroundShadow &&
++        ReadState(device, D3DRS_ALPHATESTENABLE)) {
++        const DWORD test = ReadState(device, D3DRS_ALPHAFUNC);
++        if (known.role == Role::Sky ||
++            (test != D3DCMP_GREATER && test != D3DCMP_GREATEREQUAL)) return nullptr;
++        cutOff = (static_cast<float>(ReadState(device, D3DRS_ALPHAREF) & 255u) +
++                  0.5f) / 255.0f;
++    }
++    if (known.role == Role::Sky && !HasSkyTexture(device, known)) return nullptr;
++    for (const highlights::Shader::Marked& marked : known.marked) {
++        if (marked.cutOff == cutOff) return marked.shader;
++    }
++    IDirect3DPixelShader9* shader{};
++    const std::vector<DWORD> code =
++        highlights::MarkedBytecode(bound, known, cutOff);
++    if (!code.empty()) {
++        const HRESULT result = Raw(device, kCreatePixelShader, code.data(), &shader);
++        if (FAILED(result)) {
++            LogWarning("HDR: marking shader rejected: 0x%08lX",
++                       static_cast<unsigned long>(result));
++            shader = nullptr;
++        }
++    }
++    highlights::AddMarked(known, cutOff, shader);
++    return shader;
++}
++
++// Any draw into the FP16 scene while a boost is on.
++template <typename Draw>
++HRESULT DrawBoosted(IDirect3DDevice9* device, const Draw& draw) {
++    using highlights::Role;
++    HRESULT result = D3D_OK;
++    IDirect3DPixelShader9* bound{};
++    highlights::Shader* const known = BoundShader(device, bound);
++    if (known && known->role == Role::BloomComposite) {
++        g_internal = true;
++        const bool drawn = DrawBoostedComposite(device, bound, draw, result);
++        g_internal = false;
++        g_boostDone = true;
++        Release(bound);
++        return drawn ? result : DrawPicturePass(device, draw);
++    }
++    IDirect3DPixelShader9* const marked =
++        known ? MarkedShader(device, bound, *known) : nullptr;
++    if (marked) {
++        Raw(device, kSetPixelShader, marked);
++        result = draw();
++        Raw(device, kSetPixelShader, bound);
++    } else if (g_blend.enable) {
++        // What is drawn over a mark fades it; light added to it, or clouds over
++        // the sky, leave it. The game never blends with the scene's alpha.
++        const bool covers = g_blend.destination == D3DBLEND_INVSRCALPHA &&
++            !(known && known->role == Role::Sky && HasSkyTexture(device, *known));
++        WriteState(device, D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
++        WriteState(device, D3DRS_SRCBLENDALPHA, D3DBLEND_ZERO);
++        WriteState(device, D3DRS_DESTBLENDALPHA,
++                   covers ? D3DBLEND_INVSRCALPHA : D3DBLEND_ONE);
++        WriteState(device, D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
++        result = DrawPicturePass(device, draw);
++        WriteState(device, D3DRS_SEPARATEALPHABLENDENABLE, g_blend.separate);
++        WriteState(device, D3DRS_SRCBLENDALPHA, g_blend.sourceAlpha);
++        WriteState(device, D3DRS_DESTBLENDALPHA, g_blend.destinationAlpha);
++        WriteState(device, D3DRS_BLENDOPALPHA, g_blend.operationAlpha);
++    } else {
++        result = draw();
++    }
++    Release(bound);
++    return result;
++}
++
+ template <typename Draw>
+ __forceinline HRESULT DrawHook(IDirect3DDevice9* device, const Draw& draw) {
+     if (g_internal || device != g_device) return draw();
+     HRESULT result = D3D_OK;
+-    if (g_targetIsFp16) {
+-        result = draw();
+-        // Unlike 8 bits, FP16 keeps what a subtraction leaves below zero
+-        if (g_blend.enable && (g_blend.operation == D3DBLENDOP_REVSUBTRACT ||
+-                               g_blend.operation == D3DBLENDOP_SUBTRACT)) {
+-            g_internal = true;
+-            Redraw(device, Shader(device, g_objects.zeroShader, bytecode::kZero),
+-                   D3DRS_BLENDOP, D3DBLENDOP_MAX, g_blend.operation, draw);
+-            g_internal = false;
+-        }
+-        return result;
++    if (highlights::Active()) {
++        if (g_boostDone) ObserveSun(device); // comes after the composite
++        else if (g_targetIsFp16) return DrawBoosted(device, draw);
+     }
++    if (g_targetIsFp16) return DrawPicturePass(device, draw);
+     if (g_targetIsHudSurface && (g_blend.writeMask & 7u) && SamplesPicture(device)) {
+         g_internal = true;
+         const bool drawn = DrawPicture(device, draw, result);
+@@ -902,6 +1154,7 @@ void ForgetFrame() {
+     g_targetIsFp16 = false;
+     g_coverageApplied = false;
+     g_overlayRedirected = false;
++    g_boostDone = false;
+ }
+ 
+ } // namespace
+@@ -1026,6 +1279,8 @@ void AfterOverlay(IDirect3DDevice9* device) {
+     g_overlayRedirected = false;
+     g_finalSurface = nullptr;
+     g_hasPicture = false;
++    g_boostDone = false;
++    highlights::BeginFrame(settings::Active(), g_status == Status::Hdr);
+     ReadBlendStates(device);
+ }
+ 
+@@ -1046,6 +1301,7 @@ bool OnDeviceReleased(IDirect3DDevice9* device, ULONG references,
+         ForgetFrame();
+         device->AddRef(); // so the last Release goes through the hooks
+         ReleaseObjects();
++        highlights::ForgetShaders();
+         device->Release();
+         return true;
+     }
+@@ -1053,6 +1309,7 @@ bool OnDeviceReleased(IDirect3DDevice9* device, ULONG references,
+         g_device = nullptr;
+         ForgetFrame();
+         g_objects = {};
++        highlights::ForgetShaders();
+     }
+     return false;
+ }
+diff --git a/src/d3d9/hdr/hdr_shaders.cpp b/src/d3d9/hdr/hdr_shaders.cpp
+index 7046d0d..f39d629 100644
+--- a/src/d3d9/hdr/hdr_shaders.cpp
++++ b/src/d3d9/hdr/hdr_shaders.cpp
+@@ -3,6 +3,7 @@
+ #include "d3d9/hdr/bytecode/color_grade.h"
+ #include "d3d9/hdr/bytecode/glare_composite.h"
+ #include "d3d9/hdr/bytecode/sun_shaft_composite.h"
++#include "d3d9/hdr/shader_tokens.h"
+ #include "diagnostics/log.h"
+ 
+ #include <algorithm>
+@@ -22,72 +23,9 @@ constexpr std::uint32_t kSunShaftComposite = 0x3BBBEDBFu;
+ constexpr std::uint32_t kColorGrade = 0xCBBB4A6Eu;
+ constexpr std::uint32_t kBloomExtract = 0xF4A683BAu;
+ 
+-constexpr DWORD kPixelShader30 = 0xFFFF0300u;
+-constexpr DWORD kEnd = 0x0000FFFFu;
+-constexpr DWORD kOpMov = 1u;
+-constexpr DWORD kOpMin = 10u;
+-constexpr DWORD kOpMax = 11u;
+-constexpr DWORD kOpDcl = 31u;
+-constexpr DWORD kOpTexld = 66u;
+-constexpr DWORD kOpDef = 81u;
+-constexpr DWORD kOpComment = 0xFFFEu;
+-
+-constexpr DWORD kTypeTemp = 0u;
+-constexpr DWORD kTypeConst = 2u;
+-constexpr DWORD kTypeColorOut = 8u;
+-constexpr DWORD kTypeSampler = 10u;
+-constexpr unsigned kTempCount = 32u;
+-constexpr unsigned kConstantCount = 224u;
+-
+-constexpr DWORD kParameter = 0x80000000u;
+-constexpr DWORD kSaturate = 0x00100000u;
+-constexpr DWORD kMaskXyz = 0x00070000u;
+-constexpr DWORD kMaskW = 0x00080000u;
+-constexpr DWORD kMaskAll = 0x000F0000u;
+-constexpr DWORD kSwizzleXyzw = 0x00E40000u;
+-constexpr DWORD kSwizzleX = 0x00000000u;
+-constexpr DWORD kSwizzleY = 0x00550000u;
+-constexpr DWORD kSwizzleW = 0x00FF0000u;
+-
+-constexpr DWORD Instruction(DWORD opcode, DWORD length) {
+-    return opcode | (length << 24);
+-}
+-constexpr DWORD Register(DWORD type, DWORD index) {
+-    return kParameter | ((type & 7u) << 28) | ((type & 0x18u) << 8) | index;
+-}
+-DWORD RegisterType(DWORD token) {
+-    return ((token >> 28) & 7u) | ((token >> 8) & 0x18u);
+-}
+-DWORD RegisterIndex(DWORD token) { return token & 0x7FFu; }
+-
+ // Far beyond anything the game lights, only there to keep infinities out
+ constexpr float kColorCeiling = 64.0f;
+ 
+-std::size_t InstructionLength(DWORD token) {
+-    return (token & 0xFFFFu) == kOpComment
+-        ? 1u + ((token >> 16) & 0x7FFFu)
+-        : 1u + ((token >> 24) & 0xFu);
+-}
+-
+-std::size_t BytecodeLength(const DWORD* bytecode) {
+-    constexpr std::size_t kLimit = 1u << 16;
+-    std::size_t index = 1u;
+-    while (index < kLimit) {
+-        if (bytecode[index] == kEnd) return index + 1u;
+-        index += InstructionLength(bytecode[index]);
+-    }
+-    return 0u;
+-}
+-
+-std::uint32_t Hash(const DWORD* bytecode, std::size_t length) {
+-    const auto* const bytes = reinterpret_cast<const std::uint8_t*>(bytecode);
+-    std::uint32_t hash = 2166136261u;
+-    for (std::size_t i = 0; i < length * sizeof(DWORD); ++i) {
+-        hash = (hash ^ bytes[i]) * 16777619u;
+-    }
+-    return hash;
+-}
+-
+ // Shaders whose result is a depth, written to R32F: not a colour, hands off.
+ bool WritesDepth(const DWORD* comment, std::size_t length) {
+     const std::string_view text(
+diff --git a/src/d3d9/hdr/highlight_average.hlsl b/src/d3d9/hdr/highlight_average.hlsl
+new file mode 100644
+index 0000000..2aa211a
+--- /dev/null
++++ b/src/d3d9/hdr/highlight_average.hlsl
+@@ -0,0 +1,14 @@
++// Highlight boost, measuring: averages the 16 x 16 texels a pixel covers.
++sampler2D source : register(s0); // bilinear
++float4 cell : register(c0);      // size of a pixel of the target in uv
++
++float4 main(float2 uv : TEXCOORD0) : COLOR {
++    float4 sum = 0;
++    [loop] for (int y = 0; y < 8; ++y) {
++        [loop] for (int x = 0; x < 8; ++x) {
++            sum += tex2Dlod(source, float4(
++                uv + ((float2(x, y) + 0.5) / 8 - 0.5) * cell.xy, 0, 0));
++        }
++    }
++    return sum / 64;
++}
+diff --git a/src/d3d9/hdr/highlight_composite.hlsl b/src/d3d9/hdr/highlight_composite.hlsl
+new file mode 100644
+index 0000000..2c1f49b
+--- /dev/null
++++ b/src/d3d9/hdr/highlight_composite.hlsl
+@@ -0,0 +1,40 @@
++// glare_composite.hlsl with the highlight boost: our own addition, not something
++// the game holds. Used instead of it only while a boost is on. After the bloom
++// was taken from the scene, so the boost does not spread through it.
++#include "highlight_mask.hlsli"
++sampler2D sceneMap : register(s0);
++sampler2D glare0 : register(s1);
++sampler2D glare1 : register(s2);
++sampler2D glare2 : register(s3);
++sampler2D glare3 : register(s4);
++sampler2D glare4 : register(s5);
++sampler2D glare5 : register(s6);
++sampler2D limitMap : register(s7);
++float4 colorScale : register(c0);
++float4 blendFactor : register(c1);
++float4 strength : register(c2); // sky, more of it around the sun, sparkle, 1 / most useful boost
++float4 sun : register(c3);      // position in uv, width / height
++
++float4 main(float2 uv : TEXCOORD0) : COLOR {
++    const float4 glare = saturate(
++        (tex2D(glare0, uv) + tex2D(glare1, uv) + tex2D(glare2, uv) +
++         tex2D(glare3, uv) + tex2D(glare4, uv) + tex2D(glare5, uv)) *
++        blendFactor.x);
++    const float4 source = tex2D(sceneMap, uv);
++    const float3 scene = max(source.rgb * colorScale.x, 0);
++    const float3 plain = scene + glare.rgb * (1 - saturate(scene));
++
++    const float4 limits = tex2D(limitMap, 0.5);
++    const float light = dot(scene, kLuma);
++    const float2 away = (uv - sun.xy) * float2(sun.z, 1);
++    const float near = exp(-dot(away, away) * 16); // a quarter of the height
++    // Less when much of the picture is boosted, but the sun itself stays small
++    const float share = saturate(limits.b * strength.w);
++    const float sky = strength.x * share + strength.y * near * lerp(share, 1, near);
++    const float sparkle = strength.z * share;
++    const float boost = sky * SkyShare(source.a, light) +
++                        sparkle * SparkleShare(source.a, light);
++    // The marks end here: anything marked was opaque.
++    const float alpha = source.a < 0 || source.a > 1 ? 1 : source.a;
++    return float4(plain * (1 + boost * limits.a), alpha);
++}
+diff --git a/src/d3d9/hdr/highlight_limits.hlsl b/src/d3d9/hdr/highlight_limits.hlsl
+new file mode 100644
+index 0000000..f7b7b8f
+--- /dev/null
++++ b/src/d3d9/hdr/highlight_limits.hlsl
+@@ -0,0 +1,24 @@
++// Highlight boost, measuring: turns the picture's averages into limits.
++// OLED displays dim as the bright area grows, so a boost beyond that would only
++// darken the rest. Limits tighten at once and loosen over a moment.
++// r, g = the averages (highlight_meter.hlsl), kept for the next frame,
++// b = largest useful boost over white for this much area, a = room left, 0 to 1.
++sampler2D measured : register(s0);
++sampler2D previous : register(s1);
++float4 display : register(c0); // white and peak in nits, part of the way to go
++
++float4 main() : COLOR {
++    const float2 now = tex2D(measured, 0.5).rg;
++    const float2 before = tex2D(previous, 0.5).rg;
++    const float2 kept = display.z < 1 ? max(now, lerp(before, now, display.z)) : now;
++    // Nits a current OLED monitor holds over 2, 10, 25 and 100 % of the screen
++    const float area = kept.x;
++    const float held =
++        area < 0.02 ? 1000 :
++        area < 0.10 ? lerp(1000, 450, (area - 0.02) / 0.08) :
++        area < 0.25 ? lerp(450, 364, (area - 0.10) / 0.15) :
++                      lerp(364, 254, saturate((area - 0.25) / 0.75));
++    const float brightest = max(min(held, display.y) / display.x, 1);
++    const float room = saturate((254 - kept.y * display.x) / 190);
++    return float4(kept, pow(brightest, 1 / 2.2) - 1, room);
++}
+diff --git a/src/d3d9/hdr/highlight_mask.hlsli b/src/d3d9/hdr/highlight_mask.hlsli
+new file mode 100644
+index 0000000..a157a10
+--- /dev/null
++++ b/src/d3d9/hdr/highlight_mask.hlsli
+@@ -0,0 +1,13 @@
++// How much of the highlight boost a pixel takes, 0 to 1. The materials leave a
++// mark in the scene's alpha (highlights.cpp): above 1 a sparkle, below 0 sky.
++// `light` is the pixel's own luma, white = 1, so dark pixels never change.
++static const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
++
++float SkyShare(float mark, float light) {
++    const float bright = saturate((light - 0.6) / 0.4);
++    return saturate(-mark) * bright * bright;
++}
++
++float SparkleShare(float mark, float light) {
++    return saturate(mark - 1) * saturate((light - 0.5) / 0.5);
++}
+diff --git a/src/d3d9/hdr/highlight_meter.hlsl b/src/d3d9/hdr/highlight_meter.hlsl
+new file mode 100644
+index 0000000..9e92abe
+--- /dev/null
++++ b/src/d3d9/hdr/highlight_meter.hlsl
+@@ -0,0 +1,21 @@
++// Highlight boost, measuring: averages 4 x 4 points of the scene per pixel.
++// r = share of the picture that is boosted, g = light, linear, white = 1.
++#include "highlight_mask.hlsli"
++sampler2D sceneMap : register(s0);
++float4 cell : register(c0); // size of a pixel of the target in uv, colour scale
++
++float4 main(float2 uv : TEXCOORD0) : COLOR {
++    float2 sum = 0;
++    [loop] for (int y = 0; y < 4; ++y) {
++        [loop] for (int x = 0; x < 4; ++x) {
++            const float4 at = float4(
++                uv + ((float2(x, y) + 0.5) / 4 - 0.5) * cell.xy, 0, 0);
++            const float4 scene = tex2Dlod(sceneMap, at);
++            const float3 color = max(scene.rgb * cell.z, 0);
++            const float light = dot(color, kLuma);
++            sum.x += SkyShare(scene.a, light) + SparkleShare(scene.a, light);
++            sum.y += dot(pow(color, 2.2), kLuma);
++        }
++    }
++    return float4(sum / 16, 0, 1);
++}
+diff --git a/src/d3d9/hdr/highlights.cpp b/src/d3d9/hdr/highlights.cpp
+new file mode 100644
+index 0000000..a0c253f
+--- /dev/null
++++ b/src/d3d9/hdr/highlights.cpp
+@@ -0,0 +1,406 @@
++#include "d3d9/hdr/highlights.h"
++
++#include "d3d9/hdr/shader_tokens.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++#include <optional>
++#include <string_view>
++#include <unordered_map>
++
++namespace novafix::d3d9::hdr::highlights {
++namespace {
++
++using namespace shaders;
++
++constexpr std::uint32_t kGroundShadow = 0x3B384CE0u;
++constexpr std::uint32_t kBloomComposite = 0xDABADAACu;
++constexpr std::uint32_t kSunMask = 0xCC42EA11u;
++
++// ---- Which shader is what ----
++
++// A shader's own list of its constants and textures (D3DXSHADER_CONSTANTTABLE)
++template <typename Visit>
++void ForEachConstant(const DWORD* bytecode, std::size_t length, const Visit& visit) {
++    constexpr std::size_t kHeader = 20u;
++    constexpr std::size_t kEntry = 20u;
++    for (std::size_t i = 1u; i + 1u < length; i += InstructionLength(bytecode[i])) {
++        if ((bytecode[i] & 0xFFFFu) != kOpComment) continue;
++        std::string_view table(
++            reinterpret_cast<const char*>(&bytecode[i + 1u]),
++            (InstructionLength(bytecode[i]) - 1u) * sizeof(DWORD));
++        if (table.substr(0, 4) != "CTAB") continue;
++        table.remove_prefix(4u);
++        std::array<DWORD, 5> header{};
++        if (table.size() < kHeader) return;
++        std::memcpy(header.data(), table.data(), kHeader);
++        const std::size_t count = header[3];
++        const std::size_t entries = header[4];
++        if (entries > table.size() ||
++            count > (table.size() - entries) / kEntry) return;
++        for (std::size_t n = 0; n < count; ++n) {
++            const char* const entry = table.data() + entries + n * kEntry;
++            DWORD nameOffset = 0;
++            WORD index = 0;
++            std::memcpy(&nameOffset, entry, sizeof(nameOffset));
++            std::memcpy(&index, entry + 6u, sizeof(index));
++            if (nameOffset >= table.size()) return;
++            const std::string_view rest = table.substr(nameOffset);
++            visit(rest.substr(0, rest.find('\0')), index);
++        }
++        return;
++    }
++}
++
++Shader Classify(const DWORD* bytecode) {
++    Shader known;
++    if (!bytecode || bytecode[0] != kPixelShader30) return known;
++    const std::size_t length = BytecodeLength(bytecode);
++    if (!length) return known;
++    switch (Hash(bytecode, length)) {
++    case kGroundShadow: known.role = Role::GroundShadow; return known;
++    case kBloomComposite: known.role = Role::BloomComposite; return known;
++    case kSunMask: known.role = Role::SunMask; return known;
++    default: break;
++    }
++
++    bool texture = false;
++    bool fog = false;
++    bool reflects = false;
++    bool moves = false; // characters, props: lit as they go
++    bool plain = true;  // no light, shadow or reflection
++    ForEachConstant(bytecode, length, [&](std::string_view name, WORD index) {
++        const auto has = [name](std::string_view part) {
++            return name.find(part) != std::string_view::npos;
++        };
++        if (name == "_sampler_00") {
++            texture = true;
++            known.sampler = index;
++        }
++        fog |= name == "fogColor";
++        reflects |= name == "dualReflectMap" || name == "cubeReflectMap";
++        moves |= name == "DirLightColors" || name == "colorLimit";
++        if (has("hadow") || has("DirLight") || has("eflect")) plain = false;
++    });
++    if (texture && reflects && !moves) known.role = Role::Sparkle;
++    else if (texture && fog && plain) known.role = Role::Sky;
++    return known;
++}
++
++// The game may create shaders on another thread than the one that draws.
++std::mutex g_mutex;
++std::unordered_map<IDirect3DPixelShader9*, Shader> g_shaders;
++
++std::atomic<ULONG> g_owned{};
++
++// Call without the lock: a Release can come back to us through the device's.
++void Release(const std::vector<Shader::Marked>& marked) {
++    for (const auto& [cutOff, shader] : marked) {
++        if (!shader) continue;
++        --g_owned;
++        shader->Release();
++    }
++}
++
++// ---- Marks ----
++
++struct Code {
++    std::vector<DWORD> tokens;
++    std::size_t end{};
++    unsigned temps{};
++    std::array<bool, kConstantCount> constantsUsed{};
++};
++
++std::optional<Code> Read(IDirect3DPixelShader9* shader) {
++    Code code;
++    UINT bytes = 0;
++    if (FAILED(shader->GetFunction(nullptr, &bytes)) || bytes < 8u) return {};
++    code.tokens.resize(bytes / sizeof(DWORD));
++    if (FAILED(shader->GetFunction(code.tokens.data(), &bytes))) return {};
++    const std::vector<DWORD>& tokens = code.tokens;
++    for (std::size_t i = 1u; i < tokens.size();) {
++        if (tokens[i] == kEnd) {
++            code.end = i;
++            return code;
++        }
++        const DWORD opcode = tokens[i] & 0xFFFFu;
++        const std::size_t size = InstructionLength(tokens[i]);
++        if (i + size >= tokens.size()) break;
++        if (opcode != kOpComment) {
++            const std::size_t last = opcode == kOpDef ? 1u : size - 1u;
++            for (std::size_t p = opcode == kOpDcl ? 2u : 1u; p <= last; ++p) {
++                const DWORD token = tokens[i + p];
++                if (!(token & kParameter)) continue;
++                const DWORD index = RegisterIndex(token);
++                if (RegisterType(token) == kTypeTemp) {
++                    code.temps = (std::max)(code.temps, unsigned(index) + 1u);
++                } else if (RegisterType(token) == kTypeConst &&
++                           index < kConstantCount) {
++                    code.constantsUsed[index] = true;
++                }
++            }
++        }
++        i += size;
++    }
++    return {};
++}
++
++// Takes a constant register the shader does not use and defines it.
++DWORD Define(Code& code, float x, float y, float z, float w) {
++    for (DWORD index = kConstantCount; index-- > 0u;) {
++        if (code.constantsUsed[index]) continue;
++        code.constantsUsed[index] = true;
++        const float values[]{x, y, z, w};
++        std::array<DWORD, 6> definition{
++            Instruction(kOpDef, 5u), Register(kTypeConst, index) | kMaskAll};
++        std::memcpy(&definition[2], &values[0], sizeof(values));
++        code.tokens.insert(code.tokens.begin() + 1, definition.begin(),
++                           definition.end());
++        code.end += definition.size();
++        return Register(kTypeConst, index);
++    }
++    return 0u;
++}
++
++void Insert(Code& code, std::size_t position, const std::vector<DWORD>& added) {
++    code.tokens.insert(code.tokens.begin() + static_cast<std::ptrdiff_t>(position),
++                       added.begin(), added.end());
++    code.end += added.size();
++}
++
++// Where the material reads its own texture's colour; 0 without one.
++std::size_t TextureRead(const Code& code, DWORD sampler) {
++    constexpr DWORD kSampler2D = 0x90000000u;
++    const auto isTexture = [sampler](DWORD token) {
++        return RegisterType(token) == kTypeSampler && RegisterIndex(token) == sampler;
++    };
++    bool flat = false;
++    for (std::size_t i = 1u; i < code.end; i += InstructionLength(code.tokens[i])) {
++        const DWORD* const token = &code.tokens[i];
++        if ((token[0] & 0xFFFFu) == kOpDcl && isTexture(token[2])) {
++            flat = (token[1] & 0xF8000000u) == kSampler2D;
++        }
++        if (flat && token[0] == Instruction(kOpTexld, 3u) &&
++            isTexture(token[3]) && RegisterType(token[1]) == kTypeTemp &&
++            (token[1] & kMaskXyz) == kMaskXyz) {
++            return i;
++        }
++    }
++    return 0u;
++}
++
++// A texel is a fleck when it is bright and much brighter than its surroundings,
++// for which a small mip level of the same texture stands. Leaves 0 to 1 in
++// `fleck`.x. The strengths come later, in the composite.
++bool FindFlecks(Code& code, DWORD sampler, DWORD fleck, DWORD around, DWORD uv) {
++    constexpr float kMipBias = 5.0f;  // 1/32 of the texture's resolution
++    constexpr float kContrast = 4.0f; // full at a quarter of white brighter
++    const DWORD luma = Define(code, 0.2126f, 0.7152f, 0.0722f, kMipBias);
++    const DWORD range = Define(code, kContrast, 2.0f, -1.0f, 0.0f); // 0.5 to 1
++    if (!luma || !range) return false;
++    const std::size_t read = TextureRead(code, sampler);
++    if (!read) return false;
++    const DWORD texel = Register(kTypeTemp, RegisterIndex(code.tokens[read + 1u]));
++    const DWORD coordinates = code.tokens[read + 2u];
++    const DWORD texture = code.tokens[read + 3u];
++    constexpr DWORD kBiased = 2u << 16;
++
++    Insert(code, read + 4u, {
++        Instruction(kOpMov, 2u), uv | kMaskW, luma | kSwizzleW,
++        Instruction(kOpTexld, 3u) | kBiased, around | kMaskAll,
++        uv | kSwizzleXyzw, texture,
++        Instruction(kOpDp3, 3u), around | kMaskX, around | kSwizzleXyzw,
++        luma | kSwizzleXyzw,
++        Instruction(kOpDp3, 3u), around | kMaskY, texel | kSwizzleXyzw,
++        luma | kSwizzleXyzw,
++        Instruction(kOpAdd, 3u), around | kMaskX, around | kSwizzleY,
++        around | kSwizzleX | kNegate,
++        Instruction(kOpMul, 3u), around | kMaskX | kSaturate, around | kSwizzleX,
++        range | kSwizzleX,
++        Instruction(kOpMad, 4u), around | kMaskY | kSaturate, around | kSwizzleY,
++        range | kSwizzleY, range | kSwizzleZ,
++        Instruction(kOpMul, 3u), fleck | kMaskX, around | kSwizzleX,
++        around | kSwizzleY});
++    // Before the read, which may overwrite its own coordinates
++    Insert(code, read, {Instruction(kOpMov, 2u), uv | kMaskAll, coordinates});
++    return true;
++}
++
++// ---- Strengths ----
++
++struct State {
++    bool hdr{};
++    float sky{};
++    float sparkle{};
++    float most{}; // boost that takes white to the peak
++    float sunX{};
++    float sunY{};
++    bool sunSeen{};
++    float sunShare{}; // fades the sun's part in and out
++    float release{1.0f};
++    std::chrono::steady_clock::time_point time{};
++} g_state;
++
++// Per unit of sky boost. The sun may outshine the sky around it.
++constexpr float kAroundSun = 1.5f / 0.8f;
++constexpr float kSunFade = 0.3f;    // seconds
++constexpr float kLimitFade = 0.25f; // seconds
++
++} // namespace
++
++void OnShaderCreated(IDirect3DPixelShader9* shader, const DWORD* bytecode) {
++    if (!shader) return;
++    Shader known = Classify(bytecode);
++    std::vector<Shader::Marked> stale;
++    {
++        const std::lock_guard lock(g_mutex);
++        // A new shader can have the address of one that is gone
++        if (const auto old = g_shaders.find(shader); old != g_shaders.end()) {
++            stale = std::move(old->second.marked);
++            g_shaders.erase(old);
++        }
++        if (known.role != Role::None) g_shaders.emplace(shader, std::move(known));
++    }
++    Release(stale);
++}
++
++Shader* Find(IDirect3DPixelShader9* shader) {
++    const std::lock_guard lock(g_mutex);
++    const auto known = g_shaders.find(shader);
++    return known == g_shaders.end() ? nullptr : &known->second;
++}
++
++std::vector<DWORD> MarkedBytecode(
++    IDirect3DPixelShader9* shader, const Shader& known, float cutOff) {
++    std::optional<Code> code = shader ? Read(shader) : std::nullopt;
++    if (!code || code->temps + 3u > kTempCount) return {};
++    // Only shaders that end as ClampOutput (hdr_shaders.cpp) leaves them:
++    // mov_sat oC0.w, result.w
++    const DWORD output = Register(kTypeColorOut, 0u) | kMaskW;
++    const std::vector<DWORD>& tokens = code->tokens;
++    if (code->end < 4u || tokens[code->end - 3u] != Instruction(kOpMov, 2u) ||
++        tokens[code->end - 2u] != (output | kSaturate)) return {};
++    const DWORD result = Register(kTypeTemp, RegisterIndex(tokens[code->end - 1u]));
++    const DWORD fleck = Register(kTypeTemp, code->temps);
++    const DWORD around = Register(kTypeTemp, code->temps + 1u);
++    const DWORD uv = Register(kTypeTemp, code->temps + 2u);
++    const DWORD numbers = Define(*code, 1.0f, -1.0f, -cutOff, 0.0f);
++    if (!numbers) return {};
++
++    std::vector<DWORD> tail;
++    switch (known.role) {
++    case Role::Sparkle:
++        if (!FindFlecks(*code, known.sampler, fleck, around, uv)) return {};
++        tail = {Instruction(kOpAdd, 3u), fleck | kMaskX, fleck | kSwizzleX,
++                numbers | kSwizzleX};
++        if (cutOff < 0.0f) {
++            tail.insert(tail.end(), {
++                Instruction(kOpMov, 2u), output, fleck | kSwizzleX});
++        } else {
++            // What the alpha test throws away must stay thrown away
++            tail.insert(tail.end(), {
++                Instruction(kOpMov, 2u), around | kMaskX | kSaturate,
++                result | kSwizzleW,
++                Instruction(kOpAdd, 3u), around | kMaskY, around | kSwizzleX,
++                numbers | kSwizzleZ,
++                Instruction(kOpCmp, 4u), output, around | kSwizzleY,
++                fleck | kSwizzleX, around | kSwizzleX});
++        }
++        break;
++    case Role::Sky:
++        tail = {Instruction(kOpMov, 2u), output, numbers | kSwizzleY};
++        break;
++    case Role::GroundShadow: {
++        constexpr DWORD kPicture = 1u; // the temporary it reads the picture into
++        tail = {Instruction(kOpMov, 2u), output,
++                Register(kTypeTemp, kPicture) | kSwizzleW};
++        break;
++    }
++    default:
++        return {};
++    }
++    code->tokens.resize(code->end - 3u);
++    code->tokens.insert(code->tokens.end(), tail.begin(), tail.end());
++    code->tokens.push_back(kEnd);
++    return std::move(code->tokens);
++}
++
++void AddMarked(Shader& known, float cutOff, IDirect3DPixelShader9* shader) {
++    known.marked.push_back({cutOff, shader});
++    if (shader) ++g_owned;
++}
++
++ULONG OwnedReferences() { return g_owned; }
++
++void ReleaseMarked() {
++    std::vector<Shader::Marked> all;
++    {
++        const std::lock_guard lock(g_mutex);
++        for (auto& [shader, known] : g_shaders) {
++            all.insert(all.end(), known.marked.begin(), known.marked.end());
++            known.marked.clear();
++        }
++    }
++    Release(all);
++}
++
++void ForgetShaders() {
++    const std::lock_guard lock(g_mutex);
++    g_shaders.clear();
++    g_owned = 0;
++}
++
++void BeginFrame(const settings::GraphicsSettings& settings, bool hdrRunning) {
++    const auto now = std::chrono::steady_clock::now();
++    const float seconds = std::clamp(
++        std::chrono::duration<float>(now - g_state.time).count(), 0.0f, 1.0f);
++    const bool wasActive = Active();
++    g_state.time = now;
++    g_state.hdr = hdrRunning;
++    g_state.sky = settings.hdrSkyAndSun;
++    g_state.sparkle = settings.hdrCrystalSparkle;
++    // As in highlight_limits.hlsl, for a small area
++    const float brightest = (std::min)(settings.hdrPeak, 1000.0f);
++    g_state.most = (std::max)(
++        std::pow(brightest / settings.hdrPaperWhite, 1.0f / 2.2f) - 1.0f, 0.0f);
++    g_state.sunShare = std::clamp(
++        g_state.sunShare + (g_state.sunSeen ? seconds : -seconds) / kSunFade,
++        0.0f, 1.0f);
++    g_state.sunSeen = false;
++    g_state.release = wasActive ? 1.0f - std::exp(-seconds / kLimitFade) : 1.0f;
++}
++
++bool Active() {
++    return g_state.hdr && (g_state.sky > 0.0f || g_state.sparkle > 0.0f);
++}
++
++bool Marks(Role role) {
++    return (role == Role::Sparkle && g_state.sparkle > 0.0f) ||
++           (role == Role::Sky && g_state.sky > 0.0f) ||
++           role == Role::GroundShadow;
++}
++
++void SetSun(float x, float y) {
++    g_state.sunX = x;
++    g_state.sunY = y;
++    g_state.sunSeen = true;
++}
++
++Boost CurrentBoost() {
++    // Strengths are meant for white at 203 nits and a peak of 1000. With less
++    // room above white the sky, which is large, takes less. Flecks are small and
++    // keep theirs; the output pass rolls them off towards the peak.
++    constexpr float kMostThen = 1.064f;
++    const float sky = g_state.sky * (std::min)(g_state.most / kMostThen, 1.0f);
++    return {sky, sky * kAroundSun * g_state.sunShare, g_state.sparkle,
++            g_state.most > 0.0f ? 1.0f / g_state.most : 0.0f, g_state.sunX, g_state.sunY, g_state.release};
++}
++
++} // namespace novafix::d3d9::hdr::highlights
+diff --git a/src/d3d9/hdr/highlights.h b/src/d3d9/hdr/highlights.h
+new file mode 100644
+index 0000000..8026175
+--- /dev/null
++++ b/src/d3d9/hdr/highlights.h
+@@ -0,0 +1,77 @@
++#pragma once
++
++#include "settings/graphics_settings.h"
++
++#include <d3d9.h>
++
++#include <vector>
++
++// Highlight boost for XIII: an artistic addition on top of HDR, off by default.
++//
++// The game holds little real detail above white, so this decides by material
++// what may shine, not by brightness alone (which lights up faces and white
++// walls). Two kinds of material leave a mark in the scene's alpha, which no
++// pass of the game reads:
++//   sparkle: bright flecks painted into the texture of static, reflective
++//            surfaces such as crystal and ice. Alpha is 1 + how much of a fleck
++//   sky:     large unlit backgrounds. Alpha is -1
++// The bloom composite then boosts what is marked (highlight_composite.hlsl), so
++// bloom, HUD and subtitles do not change. The boost shrinks as more of the
++// picture is boosted or bright, and the sky's also with less room above white.
++//
++// This file knows the shaders and the numbers; hdr_pipeline.cpp does the
++// drawing. Unless a boost is on, shaders are only looked at as the game creates
++// them: nothing is drawn, replaced or changed.
++namespace novafix::d3d9::hdr::highlights {
++
++enum class Role {
++    None,
++    Sparkle,        // material that may carry flecks
++    Sky,            // material the sky is drawn with, among other things
++    GroundShadow,   // rewrites the picture with alpha 1; has to keep the marks
++    BloomComposite, // where the boost is applied
++    SunMask,        // knows where on the screen the sun is
++};
++
++struct Shader {
++    Role role{Role::None};
++    DWORD sampler{}; // of the material's own texture
++    struct Marked {
++        float cutOff; // alpha test: least alpha that passes; negative without
++        IDirect3DPixelShader9* shader; // null when it could not be made
++    };
++    std::vector<Marked> marked;
++};
++
++// Every pixel shader, right after its creation, with the game's own bytecode.
++void OnShaderCreated(IDirect3DPixelShader9* shader, const DWORD* bytecode);
++// Null for shaders that play no part.
++Shader* Find(IDirect3DPixelShader9* shader);
++
++// Bytecode of `shader` with the mark added, or empty.
++std::vector<DWORD> MarkedBytecode(
++    IDirect3DPixelShader9* shader, const Shader& known, float cutOff);
++
++// Keeps a shader made from that, or null so that it is not tried again.
++void AddMarked(Shader& known, float cutOff, IDirect3DPixelShader9* shader);
++ULONG OwnedReferences();
++void ReleaseMarked();
++// The device is gone, and every shader with it.
++void ForgetShaders();
++
++// Once per frame; the boost stays the same until the next one.
++void BeginFrame(const settings::GraphicsSettings& settings, bool hdrRunning);
++bool Active();
++bool Marks(Role role); // materials of this kind are marked in this frame
++
++void SetSun(float x, float y); // in uv, when the game has one on screen
++
++struct Boost {
++    float sky, aroundSun, sparkle; // strengths
++    float inverseMost; // 1 / the largest boost over white the display has room for
++    float sunX, sunY;
++    float release; // how far limits may loosen in this frame, 0 to 1
++};
++Boost CurrentBoost();
++
++} // namespace novafix::d3d9::hdr::highlights
+diff --git a/src/d3d9/hdr/shader_tokens.h b/src/d3d9/hdr/shader_tokens.h
+new file mode 100644
+index 0000000..aa75e9a
+--- /dev/null
++++ b/src/d3d9/hdr/shader_tokens.h
+@@ -0,0 +1,84 @@
++#pragma once
++
++#include <windows.h>
++
++#include <cstddef>
++#include <cstdint>
++
++// The parts of the ps_3_0 token format that the HDR code reads and writes.
++namespace novafix::d3d9::hdr::shaders {
++
++constexpr DWORD kPixelShader30 = 0xFFFF0300u;
++constexpr DWORD kEnd = 0x0000FFFFu;
++constexpr DWORD kOpMov = 1u;
++constexpr DWORD kOpAdd = 2u;
++constexpr DWORD kOpMad = 4u;
++constexpr DWORD kOpMul = 5u;
++constexpr DWORD kOpDp3 = 8u;
++constexpr DWORD kOpMin = 10u;
++constexpr DWORD kOpMax = 11u;
++constexpr DWORD kOpDcl = 31u;
++constexpr DWORD kOpTexld = 66u;
++constexpr DWORD kOpDef = 81u;
++constexpr DWORD kOpCmp = 88u;
++constexpr DWORD kOpComment = 0xFFFEu;
++
++constexpr DWORD kTypeTemp = 0u;
++constexpr DWORD kTypeConst = 2u;
++constexpr DWORD kTypeColorOut = 8u;
++constexpr DWORD kTypeSampler = 10u;
++constexpr unsigned kTempCount = 32u;
++constexpr unsigned kConstantCount = 224u;
++
++constexpr DWORD kParameter = 0x80000000u;
++constexpr DWORD kSaturate = 0x00100000u;
++constexpr DWORD kMaskX = 0x00010000u;
++constexpr DWORD kMaskY = 0x00020000u;
++constexpr DWORD kMaskXyz = 0x00070000u;
++constexpr DWORD kMaskW = 0x00080000u;
++constexpr DWORD kMaskAll = 0x000F0000u;
++constexpr DWORD kNegate = 0x01000000u;
++constexpr DWORD kSwizzleXyzw = 0x00E40000u;
++constexpr DWORD kSwizzleX = 0x00000000u;
++constexpr DWORD kSwizzleY = 0x00550000u;
++constexpr DWORD kSwizzleZ = 0x00AA0000u;
++constexpr DWORD kSwizzleW = 0x00FF0000u;
++
++constexpr DWORD Instruction(DWORD opcode, DWORD length) {
++    return opcode | (length << 24);
++}
++constexpr DWORD Register(DWORD type, DWORD index) {
++    return kParameter | ((type & 7u) << 28) | ((type & 0x18u) << 8) | index;
++}
++constexpr DWORD RegisterType(DWORD token) {
++    return ((token >> 28) & 7u) | ((token >> 8) & 0x18u);
++}
++constexpr DWORD RegisterIndex(DWORD token) { return token & 0x7FFu; }
++
++constexpr std::size_t InstructionLength(DWORD token) {
++    return (token & 0xFFFFu) == kOpComment
++        ? 1u + ((token >> 16) & 0x7FFFu)
++        : 1u + ((token >> 24) & 0xFu);
++}
++
++inline std::size_t BytecodeLength(const DWORD* bytecode) {
++    constexpr std::size_t kLimit = 1u << 16;
++    std::size_t index = 1u;
++    while (index < kLimit) {
++        if (bytecode[index] == kEnd) return index + 1u;
++        index += InstructionLength(bytecode[index]);
++    }
++    return 0u;
++}
++
++// FNV-1a over the whole native bytecode
++inline std::uint32_t Hash(const DWORD* bytecode, std::size_t length) {
++    const auto* const bytes = reinterpret_cast<const std::uint8_t*>(bytecode);
++    std::uint32_t hash = 2166136261u;
++    for (std::size_t i = 0; i < length * sizeof(DWORD); ++i) {
++        hash = (hash ^ bytes[i]) * 16777619u;
++    }
++    return hash;
++}
++
++} // namespace novafix::d3d9::hdr::shaders
+diff --git a/src/overlay/panels/graphics_panel.cpp b/src/overlay/panels/graphics_panel.cpp
+index 870a987..6890f58 100644
+--- a/src/overlay/panels/graphics_panel.cpp
++++ b/src/overlay/panels/graphics_panel.cpp
+@@ -276,10 +276,11 @@ bool MinimapResetButton(const char* id, const char* tooltip) {
+     return clicked;
+ }
+ 
+-void DrawNitsSlider(const char* label, const char* description, const char* id,
+-                    float& value, float low, float high, float step) {
++void DrawHdrSlider(const char* label, const char* description, const char* id,
++                   float& value, float low, float high, float step,
++                   const char* format = "%.0f nits") {
+     widgets::SettingRow(label, description);
+-    if (ImGui::SliderFloat(id, &value, low, high, "%.0f nits",
++    if (ImGui::SliderFloat(id, &value, low, high, format,
+                            ImGuiSliderFlags_AlwaysClamp)) {
+         value = std::round(value / step) * step;
+         g_editPending = true;
+@@ -297,16 +298,25 @@ void DrawHdrSettings() {
+             "Keeps the light the game cuts off above white. Needs DXVK and a display in HDR mode. Takes effect after restart");
+         if (ImGui::Checkbox("##Hdr", &g_settings.hdr)) SaveSettings();
+         ImGui::BeginDisabled(status != Status::Hdr);
+-        DrawNitsSlider(
++        DrawHdrSlider(
+             "Paper white", "Brightness of a white surface in the 3D picture",
+             "##HdrPaperWhite", g_settings.hdrPaperWhite, 80.0f, 400.0f, 1.0f);
+-        DrawNitsSlider(
++        DrawHdrSlider(
+             "HUD brightness", "Brightness of white in the HUD and menus",
+             "##HdrHudBrightness", g_settings.hdrHudBrightness, 80.0f, 400.0f,
+             1.0f);
+-        DrawNitsSlider(
++        DrawHdrSlider(
+             "Peak brightness", "The brightest your display can show in a small area",
+             "##HdrPeak", g_settings.hdrPeak, 400.0f, 4000.0f, 10.0f);
++        DrawHdrSlider(
++            "Extra: crystal sparkle",
++            "Makes the bright flecks on crystal and ice glint. An artistic addition, not detail recovered from the game. 0 is off, 2 is a good start",
++            "##HdrCrystalSparkle", g_settings.hdrCrystalSparkle, 0.0f, 3.0f,
++            0.1f, "%.1f");
++        DrawHdrSlider(
++            "Extra: sky and sun",
++            "Makes bright sky and clouds glow, most of all around the sun. An artistic addition, not detail recovered from the game. 0 is off, 1.2 is a good start",
++            "##HdrSkyAndSun", g_settings.hdrSkyAndSun, 0.0f, 3.0f, 0.1f, "%.1f");
+         ImGui::EndDisabled();
+         widgets::EndSettingsTable();
+     }
+diff --git a/src/settings/default_config.cpp b/src/settings/default_config.cpp
+index b79432c..606fd81 100644
+--- a/src/settings/default_config.cpp
++++ b/src/settings/default_config.cpp
+@@ -124,6 +124,10 @@ void AppendGraphics(std::string& output, game::Title title) {
+         AppendValue(output, "HdrPaperWhite", value.hdrPaperWhite);
+         AppendValue(output, "HdrHudBrightness", value.hdrHudBrightness);
+         AppendValue(output, "HdrPeak", value.hdrPeak);
++        AppendLine(output, "; Extra highlights in HDR, 0 (off) to 3. Added by NovaFix, not light the game had:");
++        AppendLine(output, "; glints on crystal and ice (2 is a good start), glow of bright sky and the sun (1.2 is a good start)");
++        AppendValue(output, "HdrCrystalSparkle", value.hdrCrystalSparkle);
++        AppendValue(output, "HdrSkyAndSun", value.hdrSkyAndSun);
+     }
+     AppendBoolean(output, "RoundMinimap", value.roundMinimap);
+     AppendValue(output, "MinimapScale", value.minimapScale);
+diff --git a/src/settings/graphics_settings.cpp b/src/settings/graphics_settings.cpp
+index 329fc00..ba49643 100644
+--- a/src/settings/graphics_settings.cpp
++++ b/src/settings/graphics_settings.cpp
+@@ -47,6 +47,8 @@ void ApplyLiveFields(GraphicsSettings& target,
+     target.hdrPaperWhite = source.hdrPaperWhite;
+     target.hdrHudBrightness = source.hdrHudBrightness;
+     target.hdrPeak = source.hdrPeak;
++    target.hdrCrystalSparkle = source.hdrCrystalSparkle;
++    target.hdrSkyAndSun = source.hdrSkyAndSun;
+ }
+ 
+ void BuildPaths() {
+@@ -137,13 +139,15 @@ void Normalize(GraphicsSettings& value) {
+         std::clamp(value.minimapHorizontalOffset, -16384.0f, 16384.0f);
+     value.minimapVerticalOffset =
+         std::clamp(value.minimapVerticalOffset, -16384.0f, 16384.0f);
+-    const auto nits = [](float& level, float fallback, float low, float high) {
++    const auto keepWithin = [](float& level, float fallback, float low, float high) {
+         if (!std::isfinite(level)) level = fallback;
+         level = std::clamp(level, low, high);
+     };
+-    nits(value.hdrPaperWhite, 203.0f, 80.0f, 400.0f);
+-    nits(value.hdrHudBrightness, 203.0f, 80.0f, 400.0f);
+-    nits(value.hdrPeak, 1000.0f, 400.0f, 10000.0f);
++    keepWithin(value.hdrPaperWhite, 203.0f, 80.0f, 400.0f);
++    keepWithin(value.hdrHudBrightness, 203.0f, 80.0f, 400.0f);
++    keepWithin(value.hdrPeak, 1000.0f, 400.0f, 10000.0f);
++    keepWithin(value.hdrCrystalSparkle, 0.0f, 0.0f, 3.0f);
++    keepWithin(value.hdrSkyAndSun, 0.0f, 0.0f, 3.0f);
+ }
+ 
+ GraphicsSettings LoadSettings() {
+@@ -220,6 +224,11 @@ GraphicsSettings LoadSettings() {
+             loaded.hdrHudBrightness);
+         loaded.hdrPeak = ini::ReadFloat(
+             g_configPath, L"Graphics", L"HdrPeak", loaded.hdrPeak);
++        loaded.hdrCrystalSparkle = ini::ReadFloat(
++            g_configPath, L"Graphics", L"HdrCrystalSparkle",
++            loaded.hdrCrystalSparkle);
++        loaded.hdrSkyAndSun = ini::ReadFloat(
++            g_configPath, L"Graphics", L"HdrSkyAndSun", loaded.hdrSkyAndSun);
+     }
+     Normalize(loaded);
+     g_correctScreenSpaceAlignment.store(
+@@ -267,7 +276,7 @@ bool SaveConfig(const GraphicsSettings& value) {
+     const bool unknown = title == game::Title::Unknown;
+ 
+     std::vector<ini::Entry> entries;
+-    entries.reserve(28);
++    entries.reserve(30);
+     AddSetting(entries, L"OverrideLauncherGraphics",
+                value.overrideLauncherGraphics);
+     AddSetting(entries, L"DisplayMode",
+@@ -296,6 +305,8 @@ bool SaveConfig(const GraphicsSettings& value) {
+         AddSetting(entries, L"HdrPaperWhite", value.hdrPaperWhite);
+         AddSetting(entries, L"HdrHudBrightness", value.hdrHudBrightness);
+         AddSetting(entries, L"HdrPeak", value.hdrPeak);
++        AddSetting(entries, L"HdrCrystalSparkle", value.hdrCrystalSparkle);
++        AddSetting(entries, L"HdrSkyAndSun", value.hdrSkyAndSun);
+     }
+     AddSetting(entries, L"CenterHud", value.centerHud);
+     AddSetting(entries, L"RoundMinimap", value.roundMinimap);
+diff --git a/src/settings/graphics_settings.h b/src/settings/graphics_settings.h
+index 611c4bf..727a89c 100644
+--- a/src/settings/graphics_settings.h
++++ b/src/settings/graphics_settings.h
+@@ -43,6 +43,9 @@ struct GraphicsSettings {
+     float hdrPaperWhite{203.0f};
+     float hdrHudBrightness{203.0f};
+     float hdrPeak{1000.0f};
++    // Highlight boost, 0 to 3: added by NovaFix, not in the game
++    float hdrCrystalSparkle{0.0f};
++    float hdrSkyAndSun{0.0f};
+ };
+ 
+ void SetGraphicsTitle(game::Title title);

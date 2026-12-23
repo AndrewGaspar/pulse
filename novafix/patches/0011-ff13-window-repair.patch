@@ -1,0 +1,33 @@
+diff --git a/src/display/display_profile.cpp b/src/display/display_profile.cpp
+index 219c63c..c19ed0d 100644
+--- a/src/display/display_profile.cpp
++++ b/src/display/display_profile.cpp
+@@ -15,6 +15,10 @@ namespace {
+ 
+ std::atomic_bool g_environmentDirty{true};
+ std::atomic<ULONGLONG> g_lastMaintenance{};
++// Repairs since focus, DPI or monitors last changed. A desktop that insists on
++// its own size undoes each one, so only a few are tried
++constexpr unsigned kMaximumRepairs = 4u;
++std::atomic_uint g_repairs{};
+ std::atomic<settings::DisplayMode> g_effectiveDisplayMode{
+     settings::DisplayMode::Windowed};
+ std::atomic_bool g_initialWindowActivated{};
+@@ -228,10 +232,17 @@ void MaintainProfile(HWND window) {
+         bool expected = true;
+         g_environmentDirty.compare_exchange_strong(
+             expected, false, std::memory_order_acq_rel);
++        g_repairs.store(0u, std::memory_order_relaxed);
+     }
+     g_lastMaintenance.store(now, std::memory_order_relaxed);
++    if (g_repairs.load(std::memory_order_relaxed) >= kMaximumRepairs) return;
+     if (RepairWindow(window, settings::Active())) {
++        const unsigned repairs =
++            g_repairs.fetch_add(1u, std::memory_order_relaxed) + 1u;
+         Log("Window profile repaired after focus, DPI, or monitor topology change");
++        if (repairs == kMaximumRepairs) {
++            Log("Window profile left as the desktop has it until focus, DPI, or monitors change");
++        }
+     }
+ }
+ 

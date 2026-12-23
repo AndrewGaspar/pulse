@@ -1,0 +1,414 @@
+# Describes pulse.ini. `apply` must match src/pulse/settings.cpp in the NovaFix
+# patches: "live" there means the running game takes the change.
+#
+# Quiver changes a running Steam game's files only from the build that adds it.
+# For an older one, package with LIVE=no (see package.sh).
+format = 1
+surface = "pulse"
+title = "Pulse"
+help = "Final Fantasy XIII: HDR, ultrawide, and everything the launcher used to ask."
+
+[file.ini]
+path = "white_data/prog/win/bin/pulse.ini"
+format = "ini"
+owner = "quiver"
+reload = "poll"    # the game reads it four times a second
+
+[[page]]
+id = "hdr"
+title = "HDR"
+options = ["HDR.Enabled", "HDR.HudWhite", "HDR.PictureWhite", "HDR.MidTones", "HDR.Peak", "HDR.SkyAndSun", "HDR.CrystalSparkle", "HDR.HudStars", "HDR.HudAccents", "Menu.InGame"]
+
+[[page.group]]
+title = "Compare with SDR"
+options = ["HDR.Compare", "HDR.CompareWhite"]
+
+[[page]]
+id = "screen"
+title = "Screen"
+options = ["Screen.WindowMode", "Screen.WindowSize", "Screen.Monitor", "Screen.RenderSize", "Screen.FrameRateLimit", "Screen.VSync"]
+
+[[page]]
+id = "quality"
+title = "Quality"
+options = ["Quality.AntiAliasing", "Quality.ShadowDetail", "Quality.TextureFiltering"]
+
+[[page]]
+id = "hud"
+title = "HUD"
+options = ["HUD.Centred", "HUD.FrameRateCounter"]
+
+[[page.group]]
+title = "Minimap"
+options = ["HUD.RoundMinimap", "HUD.MinimapSize", "HUD.MinimapRight", "HUD.MinimapDown"]
+
+[[page]]
+id = "controls"
+title = "Controls and language"
+options = ["Controls.ButtonPrompts", "Controls.Vibration", "Controls.SwapConfirm", "Language.Voices", "Language.Text"]
+
+[[page]]
+id = "troubleshooting"
+title = "Troubleshooting"
+options = ["Diagnostics.DetailedLog"]
+
+# HDR
+
+[option."HDR.Enabled"]
+type = "bool"
+format = "onoff"
+label = "HDR"
+help = "Keeps the light the game normally cuts off above white. Put the display in HDR mode before starting the game; otherwise it runs without HDR."
+apply = "restart"
+
+[option."HDR.HudWhite"]
+type = "int"
+label = "HUD and menu brightness"
+help = "How bright white is in the HUD and menus. Higher makes all of it brighter."
+min = 80
+max = 600
+step = 1
+unit = "nits"
+apply = "live"
+when = { "HDR.Enabled" = true }
+
+[option."HDR.PictureWhite"]
+type = "int"
+label = "Picture brightness"
+help = "How bright normal white is in the 3D picture. Higher leaves less room for highlights."
+min = 80
+max = 600
+step = 1
+unit = "nits"
+apply = "live"
+when = { "HDR.Enabled" = true }
+
+[option."HDR.MidTones"]
+type = "float"
+label = "Mid-tones"
+help = "Brightens the 3D picture between black and white. Both ends, highlights and the HUD stay as they are."
+min = 1
+max = 1.5
+step = 0.05
+special = [{ value = 1, label = "Off" }]
+apply = "live"
+when = { "HDR.Enabled" = true }
+
+[option."HDR.Peak"]
+type = "int"
+label = "Brightest highlight"
+help = "The most your display can show in a small area."
+min = 400
+max = 4000
+step = 10
+unit = "nits"
+apply = "live"
+when = { "HDR.Enabled" = true }
+
+[option."HDR.SkyAndSun"]
+type = "float"
+label = "Extra glow on sky and sun"
+help = "Makes bright sky glow, most of all around the sun. The original game doesn't have this; 1.2 is a good start."
+min = 0
+max = 3
+step = 0.1
+special = [{ value = 0, label = "Off" }]
+apply = "live"
+when = { "HDR.Enabled" = true }
+
+[option."HDR.CrystalSparkle"]
+type = "float"
+label = "Extra sparkle on crystal and ice"
+help = "Makes the bright flecks glint. The original game doesn't have this; 2 is a good start."
+min = 0
+max = 3
+step = 0.1
+special = [{ value = 0, label = "Off" }]
+apply = "live"
+when = { "HDR.Enabled" = true }
+
+[option."HDR.HudStars"]
+type = "float"
+label = "Stars on the battle results"
+help = "How much brighter the stars you earn are than the rest of the HUD, up to the display's peak. 2.5 is a good start."
+min = 1
+max = 4
+step = 0.1
+special = [{ value = 1, label = "Off" }]
+apply = "live"
+when = { "HDR.Enabled" = true }
+
+[option."HDR.HudAccents"]
+type = "float"
+label = "Battle gauges and selected command"
+help = "How much brighter the ATB and chain gauges, a full TP gauge and the selected command are than the rest of the HUD, up to the display's peak. 1.4 is a good start."
+min = 1
+max = 4
+step = 0.1
+special = [{ value = 1, label = "Off" }]
+apply = "live"
+when = { "HDR.Enabled" = true }
+
+[option."HDR.Compare"]
+type = "enum"
+label = "Show the SDR picture"
+help = "The game's own SDR picture, next to HDR or instead of it, until the game closes. While playing, F11 switches it, or X / Square in the brightness menu."
+values = [
+  { value = "Off", label = "Off" },
+  { value = "Split", label = "On the left half" },
+  { value = "SDR", label = "Everywhere" },
+]
+apply = "live"
+when = { "HDR.Enabled" = true }
+
+[option."HDR.CompareWhite"]
+type = "int"
+label = "Brightness of the SDR picture"
+help = "How bright white is in it. Set it to what your screen shows in SDR."
+min = 80
+max = 600
+step = 1
+unit = "nits"
+apply = "live"
+when = { "HDR.Enabled" = true }
+
+[option."Menu.InGame"]
+type = "bool"
+format = "onoff"
+label = "Brightness menu in the game"
+help = "F10, or pressing both sticks, opens the brightness levels while you play. F11 compares with SDR."
+level = "advanced"
+apply = "restart"
+when = { "HDR.Enabled" = true }
+
+# Screen
+
+[option."Screen.WindowMode"]
+type = "enum"
+label = "Window"
+values = [
+  { value = "Fullscreen", label = "Full screen", help = "A borderless window as big as the screen." },
+  { value = "Borderless", label = "Borderless window" },
+  { value = "Windowed", label = "Window" },
+]
+apply = "restart"
+
+[option."Screen.WindowSize"]
+type = "enum"
+label = "Window size"
+values = [
+  { value = "1280x720", label = "1280 x 720" },
+  { value = "1920x1080", label = "1920 x 1080" },
+  { value = "2560x1080", label = "2560 x 1080" },
+  { value = "2560x1440", label = "2560 x 1440" },
+  { value = "3440x1440", label = "3440 x 1440" },
+  { value = "3840x2160", label = "3840 x 2160" },
+  { value = "5120x1440", label = "5120 x 1440" },
+]
+open = true
+apply = "restart"
+when_any = [{ "Screen.WindowMode" = "Borderless" }, { "Screen.WindowMode" = "Windowed" }]
+
+[option."Screen.Monitor"]
+type = "enum"
+label = "Monitor"
+values = [
+  { value = "Automatic", label = "Automatic" },
+  { value = "1", label = "1" },
+  { value = "2", label = "2" },
+  { value = "3", label = "3" },
+]
+open = true
+level = "advanced"
+apply = "restart"
+
+[option."Screen.RenderSize"]
+type = "enum"
+label = "Render resolution"
+help = "What the game draws at before it is fitted to the screen. Higher than the screen is sharper and slower; keep the screen's shape."
+values = [
+  { value = "Automatic", label = "The screen's own" },
+  { value = "1920x1080", label = "1920 x 1080" },
+  { value = "2560x1440", label = "2560 x 1440" },
+  { value = "3840x2160", label = "3840 x 2160" },
+  { value = "5120x1440", label = "5120 x 1440" },
+  { value = "7680x2160", label = "7680 x 2160" },
+]
+open = true
+level = "advanced"
+apply = "restart"
+when = { "Screen.WindowMode" = "Fullscreen" }
+
+[option."Screen.FrameRateLimit"]
+type = "int"
+label = "Frame rate limit"
+min = 15
+max = 1000
+step = 1
+unit = "fps"
+special = [{ value = "Off", label = "No limit" }]
+apply = "live"
+
+[option."Screen.VSync"]
+type = "enum"
+label = "V-sync"
+values = [
+  { value = "Off", label = "Off" },
+  { value = "On", label = "On" },
+  { value = "GameDefault", label = "The game's own", level = "advanced" },
+]
+apply = "restart"
+
+# Quality
+
+[option."Quality.AntiAliasing"]
+type = "enum"
+label = "Anti-aliasing (MSAA)"
+values = [
+  { value = "2", label = "2x" },
+  { value = "4", label = "4x" },
+  { value = "8", label = "8x" },
+  { value = "16", label = "16x", level = "advanced" },
+]
+apply = "restart"
+
+[option."Quality.ShadowDetail"]
+type = "enum"
+label = "Shadow detail"
+values = [
+  { value = "512", label = "512", level = "advanced" },
+  { value = "1024", label = "1024" },
+  { value = "2048", label = "2048" },
+  { value = "4096", label = "4096" },
+  { value = "8192", label = "8192" },
+]
+apply = "restart"
+
+[option."Quality.TextureFiltering"]
+type = "enum"
+label = "Texture filtering"
+help = "Keeps textures sharp at an angle, such as the ground ahead."
+values = [
+  { value = "0", label = "Off" },
+  { value = "2", label = "2x", level = "advanced" },
+  { value = "4", label = "4x" },
+  { value = "8", label = "8x" },
+  { value = "16", label = "16x" },
+]
+apply = "live"
+
+# HUD
+
+[option."HUD.Centred"]
+type = "bool"
+format = "onoff"
+label = "Centred HUD and menus"
+help = "On screens wider than 16:9, keeps them in the middle, where a 16:9 screen has them."
+apply = "live"
+
+[option."HUD.FrameRateCounter"]
+type = "bool"
+format = "onoff"
+label = "Frame rate counter"
+apply = "live"
+
+[option."HUD.RoundMinimap"]
+type = "bool"
+format = "onoff"
+label = "Round minimap"
+apply = "live"
+
+[option."HUD.MinimapSize"]
+type = "int"
+label = "Minimap size"
+min = 0
+max = 150
+step = 5
+unit = "%"
+special = [{ value = 0, label = "Hidden" }]
+apply = "live"
+
+[option."HUD.MinimapRight"]
+type = "int"
+label = "Move the minimap sideways"
+help = "Negative is left. It stops at the edge of the screen."
+min = -2400
+max = 2400
+step = 10
+level = "advanced"
+apply = "live"
+
+[option."HUD.MinimapDown"]
+type = "int"
+label = "Move the minimap up or down"
+help = "Negative is up. It stops at the edge of the screen."
+min = -700
+max = 700
+step = 10
+level = "advanced"
+apply = "live"
+
+# Controls and language
+
+[option."Controls.ButtonPrompts"]
+type = "enum"
+label = "Button pictures"
+help = "The buttons shown on screen."
+values = [
+  { value = "Automatic", label = "Whatever you're using" },
+  { value = "Controller", label = "Controller" },
+  { value = "Keyboard", label = "Keyboard" },
+]
+apply = "live"
+
+[option."Controls.Vibration"]
+type = "int"
+label = "Vibration strength"
+min = 0
+max = 200
+step = 10
+unit = "%"
+special = [{ value = 0, label = "Off" }]
+apply = "live"
+
+[option."Controls.SwapConfirm"]
+type = "bool"
+format = "onoff"
+label = "Swap confirm and cancel"
+level = "advanced"
+experimental = true
+apply = "restart"
+
+[option."Language.Voices"]
+type = "enum"
+label = "Voices"
+values = [
+  { value = "English", label = "English" },
+  { value = "Japanese", label = "Japanese" },
+]
+apply = "restart"
+
+[option."Language.Text"]
+type = "enum"
+label = "Text language"
+values = [
+  { value = "Automatic", label = "Steam's language for the game" },
+  { value = "English", label = "English" },
+  { value = "Japanese", label = "Japanese" },
+  { value = "German", label = "German" },
+  { value = "French", label = "French" },
+  { value = "Italian", label = "Italian" },
+  { value = "Spanish", label = "Spanish" },
+  { value = "Korean", label = "Korean" },
+  { value = "TraditionalChinese", label = "Chinese (traditional)" },
+]
+level = "advanced"
+apply = "restart"
+
+[option."Diagnostics.DetailedLog"]
+type = "bool"
+format = "onoff"
+label = "Detailed log"
+help = "Writes more to NovaFix's log, for finding a fault."
+level = "debug"
+apply = "restart"

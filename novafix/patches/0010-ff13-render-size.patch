@@ -1,0 +1,44 @@
+diff --git a/src/launcher/command_line.cpp b/src/launcher/command_line.cpp
+index 5abe7d6..fa470f8 100644
+--- a/src/launcher/command_line.cpp
++++ b/src/launcher/command_line.cpp
+@@ -204,23 +204,29 @@ std::wstring BuildRewrittenWide(std::wstring_view original, const char* typeName
+ 
+     const settings::GraphicsSettings graphics = settings::Active();
+     const settings::GameSettings gameSettings = settings::ActiveGame();
+-    const SIZE monitor = rewriteGraphics
++    SIZE fullscreen = rewriteGraphics
+         ? display::ConfiguredMonitorSize(graphics.monitorIndex) : SIZE{};
+-    std::wstring output = RewriteWide(
+-        original, graphics, gameSettings,
+-        static_cast<unsigned>(monitor.cx),
+-        static_cast<unsigned>(monitor.cy),
+-        rewriteGraphics, rewriteLanguages);
+     const bool desktopSized =
+         graphics.displayMode == settings::DisplayMode::BorderlessFullscreen;
++    // XIII makes its 3D targets this large, whatever the back buffer is
++    if (title == game::Title::FinalFantasyXIII && desktopSized &&
++        graphics.customBackBuffer) {
++        fullscreen = {static_cast<LONG>(graphics.backBufferWidth),
++                      static_cast<LONG>(graphics.backBufferHeight)};
++    }
++    std::wstring output = RewriteWide(
++        original, graphics, gameSettings,
++        static_cast<unsigned>(fullscreen.cx),
++        static_cast<unsigned>(fullscreen.cy),
++        rewriteGraphics, rewriteLanguages);
+     Log("Launch arguments applied: type=%s graphics=%u mode=%u render=%ux%u interface-language=%u voice-language=%u",
+         typeName,
+         rewriteGraphics ? 1u : 0u,
+         static_cast<unsigned>(graphics.displayMode),
+-        desktopSized && monitor.cx > 0
+-            ? static_cast<unsigned>(monitor.cx) : graphics.width,
+-        desktopSized && monitor.cy > 0
+-            ? static_cast<unsigned>(monitor.cy) : graphics.height,
++        desktopSized && fullscreen.cx > 0
++            ? static_cast<unsigned>(fullscreen.cx) : graphics.width,
++        desktopSized && fullscreen.cy > 0
++            ? static_cast<unsigned>(fullscreen.cy) : graphics.height,
+         static_cast<unsigned>(gameSettings.interfaceLanguage),
+         static_cast<unsigned>(gameSettings.voiceLanguage));
+     return output;

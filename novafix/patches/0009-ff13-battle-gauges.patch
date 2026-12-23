@@ -1,0 +1,159 @@
+diff --git a/README.md b/README.md
+index 60f30d7..b27c62e 100644
+--- a/README.md
++++ b/README.md
+@@ -121,7 +121,7 @@ Set `HdrPeak` to what your display can show in a small area. `HdrPaperWhite` and
+ 
+ `HdrCrystalSparkle` and `HdrSkyAndSun` (0 to 3, off by default) add highlights the game never had: glints on crystal and ice, and a glow on bright sky and around the sun. They're a matter of taste, not recovered detail. 2 and 1.2 are good starting points. They get weaker by themselves when much of the picture is bright, because OLED displays dim then
+ 
+-`HdrHudStars` (1 to 4, 2.5 by default) makes the earned stars on the battle results shine: that many times as bright as white in the HUD, but never above `HdrPeak`. `HdrHudAccents` does the same for the glow on the ATB gauge and is off at 1, the default. The rest of the HUD stays as it is
++`HdrHudStars` (1 to 4, 2.5 by default) makes the earned stars on the battle results shine: that many times as bright as white in the HUD, but never above `HdrPeak`. `HdrHudAccents` (1 to 4, 1.4 by default) does the same for what fills the ATB gauge and an enemy's chain gauge, for a full TP gauge and for the selected command. 1 turns either off. The rest of the HUD stays as it is
+ 
+ `HdrMidTones` (1 to 1.5, off at 1) brightens the 3D picture between black and white. Black, white, everything above white and the HUD stay as they are
+ 
+diff --git a/src/game/titles/ff13/ui/hud_light_parts.cpp b/src/game/titles/ff13/ui/hud_light_parts.cpp
+index 6eeb0c2..b6d3a73 100644
+--- a/src/game/titles/ff13/ui/hud_light_parts.cpp
++++ b/src/game/titles/ff13/ui/hud_light_parts.cpp
+@@ -7,7 +7,6 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+-#include <string_view>
+ 
+ namespace novafix::game::ff13_ui::hud_light_parts {
+ 
+@@ -40,22 +39,39 @@ bool IsEarnedStar(const void* product, const GuiNode* node, std::uintptr_t) {
+     return std::find(stars.begin(), stars.end(), node) != stars.end();
+ }
+ 
+-// HP and ATB: the glow that runs along the ATB gauge, a group of sprites seen
+-// through a moving mask of that name.
+-bool IsAtbGlow(const void*, const GuiNode* node, std::uintptr_t imageBase) {
+-    constexpr std::uint32_t kMaskedGroupVtableRva = Rva(0x119F9E0u);
+-    constexpr std::size_t kMaskOffset = 0xF4u;
+-    constexpr std::size_t kTextureNameOffset = 0x20u;
+-    constexpr std::string_view kName("atb_uv\0", 7u);
+-    if (VtableRva(node, imageBase) != kMaskedGroupVtableRva) return false;
+-    const auto* const mask = Read<const std::byte*>(node, kMaskOffset);
+-    return mask && std::memcmp(mask + kTextureNameOffset, kName.data(),
+-                               kName.size()) == 0;
++// The ids of a node are those of the game's own layout files.
++// Command window: the moving light in the ATB gauge, as far as it has filled.
++bool IsAtbCharge(const void*, const GuiNode* node, std::uintptr_t) {
++    constexpr std::int32_t kCharge = 555;
++    return node->resourceId == kCharge;
++}
++
++// Command list: what lies over the command that is selected.
++bool IsSelectedCommand(const void*, const GuiNode* node, std::uintptr_t) {
++    constexpr std::int32_t kSelected = 2064;
++    return node->resourceId == kSelected;
++}
++
++// TP gauge: the yellow that marks the points one has, once that is all of them.
++bool IsFullTp(const void*, const GuiNode* node, std::uintptr_t) {
++    constexpr std::int32_t kFill = 1350;
++    constexpr float kFull = 0.995f;
++    return node->resourceId == kFill && node->parent &&
++           node->worldMatrix[0] >= kFull * node->parent->worldMatrix[0];
++}
++
++// An enemy's chain gauge: what fills it on the way to a stagger and after.
++bool IsChainCharge(const void*, const GuiNode* node, std::uintptr_t) {
++    constexpr std::int32_t kCharge = 375;
++    return node->resourceId == kCharge;
+ }
+ 
+ constexpr std::array kParts{
+     Part{Rva(0x1144C40u), HudLight::Star, &IsEarnedStar},
+-    Part{Rva(0x1143400u), HudLight::Accent, &IsAtbGlow}};
++    Part{Rva(0x11421E0u), HudLight::Accent, &IsAtbCharge},
++    Part{Rva(0x1146338u), HudLight::Accent, &IsSelectedCommand},
++    Part{Rva(0x1146CD0u), HudLight::Accent, &IsFullTp},
++    Part{Rva(0x1141B98u), HudLight::Accent, &IsChainCharge}};
+ 
+ } // namespace
+ 
+diff --git a/src/overlay/panels/graphics_panel.cpp b/src/overlay/panels/graphics_panel.cpp
+index 0bedcb4..c1c13b4 100644
+--- a/src/overlay/panels/graphics_panel.cpp
++++ b/src/overlay/panels/graphics_panel.cpp
+@@ -326,8 +326,8 @@ void DrawHdrSettings() {
+             "How much brighter than the rest of the HUD the stars on the battle results are, up to the display's peak. 1 is like the rest",
+             "##HdrHudStars", g_settings.hdrHudStars, 1.0f, 4.0f, 0.1f, "%.1f");
+         DrawHdrSlider(
+-            "HUD: ATB glow",
+-            "How much brighter than the rest of the HUD the glow on the ATB gauge is, up to the display's peak. 1 is like the rest",
++            "HUD: gauges and command",
++            "How much brighter than the rest of the HUD the filled ATB and chain gauges, a full TP gauge and the selected command are, up to the display's peak. 1 is like the rest",
+             "##HdrHudAccents", g_settings.hdrHudAccents, 1.0f, 4.0f, 0.1f, "%.1f");
+         ImGui::EndDisabled();
+         widgets::EndSettingsTable();
+diff --git a/src/overlay/panels/pulse_panel.cpp b/src/overlay/panels/pulse_panel.cpp
+index d07fdce..5d310b1 100644
+--- a/src/overlay/panels/pulse_panel.cpp
++++ b/src/overlay/panels/pulse_panel.cpp
+@@ -48,8 +48,8 @@ constexpr Level kLevels[]{
+     {"HDR.HudStars", "Stars on the battle results",
+      "Times the HUD's brightness, up to the display's peak. 1 is like the rest",
+      &pulse::Settings::hdrHudStars, 1.0f, 4.0f, 0.1f, "%.1f"},
+-    {"HDR.HudAccents", "Glow on the ATB gauge",
+-     "Times the HUD's brightness, up to the display's peak. 1 is like the rest",
++    {"HDR.HudAccents", "Battle gauges and command",
++     "ATB, chain gauge, full TP and the selected command, times the HUD's brightness",
+      &pulse::Settings::hdrHudAccents, 1.0f, 4.0f, 0.1f, "%.1f"},
+ };
+ 
+diff --git a/src/pulse/settings.h b/src/pulse/settings.h
+index ad87b54..b5238d6 100644
+--- a/src/pulse/settings.h
++++ b/src/pulse/settings.h
+@@ -47,7 +47,7 @@ struct Settings {
+     float hdrSkyAndSun{0.0f};
+     float hdrCrystalSparkle{0.0f};
+     float hdrHudStars{2.5f};
+-    float hdrHudAccents{1.0f};
++    float hdrHudAccents{1.4f};
+     // Lift between black and picture white, 1 = off
+     float hdrMidTones{1.0f};
+     Compare hdrCompare{Compare::Off};  // off at every start, see ResetCompare
+diff --git a/src/settings/graphics_settings.cpp b/src/settings/graphics_settings.cpp
+index e25e51b..03e4d94 100644
+--- a/src/settings/graphics_settings.cpp
++++ b/src/settings/graphics_settings.cpp
+@@ -155,7 +155,7 @@ void Normalize(GraphicsSettings& value) {
+     keepWithin(value.hdrCrystalSparkle, 0.0f, 0.0f, 3.0f);
+     keepWithin(value.hdrSkyAndSun, 0.0f, 0.0f, 3.0f);
+     keepWithin(value.hdrHudStars, 2.5f, 1.0f, 4.0f);
+-    keepWithin(value.hdrHudAccents, 1.0f, 1.0f, 4.0f);
++    keepWithin(value.hdrHudAccents, 1.4f, 1.0f, 4.0f);
+     keepWithin(value.hdrMidTones, 1.0f, 1.0f, 1.5f);
+     keepWithin(value.hdrCompareWhite, 300.0f, 80.0f, 600.0f);
+ }
+diff --git a/src/settings/graphics_settings.h b/src/settings/graphics_settings.h
+index c183f90..3ccdcbd 100644
+--- a/src/settings/graphics_settings.h
++++ b/src/settings/graphics_settings.h
+@@ -51,7 +51,7 @@ struct GraphicsSettings {
+     float hdrSkyAndSun{0.0f};
+     // Parts of the HUD that shine: times its white, 1 = like the rest
+     float hdrHudStars{2.5f};
+-    float hdrHudAccents{1.0f};
++    float hdrHudAccents{1.4f};
+     // Lift between black and paper white, 1 = none
+     float hdrMidTones{1.0f};
+     // Not in NovaFix.ini: only for a look while playing
+diff --git a/tests/pulse/settings_test.cpp b/tests/pulse/settings_test.cpp
+index 627786b..62867a3 100644
+--- a/tests/pulse/settings_test.cpp
++++ b/tests/pulse/settings_test.cpp
+@@ -118,7 +118,7 @@ void ReadsTheFile() {
+     CHECK(s.hdrHud == 400.0f);  // out of range: the default stays
+     CHECK(s.hdrPeak == 1500.0f);
+     CHECK(s.hdrHudStars == 1.0f);
+-    CHECK(s.hdrHudAccents == 1.0f); // below 1: the default stays
++    CHECK(s.hdrHudAccents == 1.4f); // below 1: the default stays
+     CHECK(s.hdrMidTones == 1.2f);
+     CHECK(s.hdrCompare == pulse::Compare::Off); // never left from the last run
+     CHECK(s.hdrCompareWhite == 200.0f);

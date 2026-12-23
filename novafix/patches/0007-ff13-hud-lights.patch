@@ -1,0 +1,1289 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b902673..b9c4243 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -56,6 +56,8 @@ set(NOVAFIX_SOURCES
+     src/d3d9/hdr/hdr_pipeline.cpp
+     src/d3d9/hdr/hdr_shaders.cpp
+     src/d3d9/hdr/highlights.cpp
++    src/d3d9/hdr/hud_lights.cpp
++    src/d3d9/hdr/shader_code.cpp
+     src/d3d9/shaders/shader_bytecode_identity.cpp
+     src/d3d9/shaders/shader_corrections.cpp
+     src/d3d9/presentation/presentation_router.cpp
+@@ -89,6 +91,7 @@ set(NOVAFIX_SOURCES
+     src/game/titles/ff13/ui/backdrop/backdrop_capture.cpp
+     src/game/titles/ff13/ui/battle_hud_layout.cpp
+     src/game/titles/ff13/ui/hud_clip.cpp
++    src/game/titles/ff13/ui/hud_light_parts.cpp
+     src/game/titles/ff13/ui/gui_aspect.cpp
+     src/game/titles/ff13/ui/map_alert_vfx.cpp
+     src/game/titles/ff13/ui/menu/menu_aspect.cpp
+diff --git a/README.md b/README.md
+index 0ebc09d..64e512a 100644
+--- a/README.md
++++ b/README.md
+@@ -121,6 +121,8 @@ Set `HdrPeak` to what your display can show in a small area. `HdrPaperWhite` and
+ 
+ `HdrCrystalSparkle` and `HdrSkyAndSun` (0 to 3, off by default) add highlights the game never had: glints on crystal and ice, and a glow on bright sky and around the sun. They're a matter of taste, not recovered detail. 2 and 1.2 are good starting points. They get weaker by themselves when much of the picture is bright, because OLED displays dim then
+ 
++`HdrHudStars` (1 to 4, 2.5 by default) makes the earned stars on the battle results shine: that many times as bright as white in the HUD, but never above `HdrPeak`. `HdrHudAccents` does the same for the glow on the ATB gauge and is off at 1, the default. The rest of the HUD stays as it is
++
+ 
+ 
+ 
+diff --git a/src/d3d9/hdr/bytecode/output.h b/src/d3d9/hdr/bytecode/output.h
+index d40daee..f536721 100644
+--- a/src/d3d9/hdr/bytecode/output.h
++++ b/src/d3d9/hdr/bytecode/output.h
+@@ -22,57 +22,62 @@ inline constexpr DWORD kOutput[] = {
+     0x00000000, 0x05000051, 0xa00f000f, 0xbfc00000, 0x00000000, 0x00000000,
+     0x00000000, 0x05000051, 0xa00f0010, 0x400ccccd, 0x400ccccd, 0x400ccccd,
+     0x00000000, 0x0200001f, 0x80000005, 0x90030000, 0x0200001f, 0x90000000,
+-    0xa00f0801, 0x0200001f, 0x90000000, 0xa00f0800, 0x03000042, 0x800f0000,
+-    0x90040000, 0xa0e40800, 0x03000005, 0x80070001, 0xa0aa0000, 0x80240000,
+-    0x04000058, 0x80080001, 0xa1ff0000, 0xa0000002, 0xa0000003, 0x02050029,
+-    0x80ff0001, 0x81ff0001, 0x03000042, 0x800f0002, 0x90040000, 0xa0e40801,
+-    0x0300000b, 0x80070002, 0x80240002, 0xa0240004, 0x02000001, 0x80170003,
+-    0x80240002, 0x03000005, 0x80070003, 0x80240003, 0xa0240005, 0x03000002,
+-    0x80070003, 0x80240003, 0xa0240006, 0x02000013, 0x800f0004, 0x80240003,
+-    0x03000002, 0x80070003, 0x80240003, 0x81e40004, 0x03000005, 0x80070003,
+-    0x80240003, 0xa0240007, 0x03000002, 0x80080001, 0x81ff0000, 0xa0000003,
+-    0x03000005, 0x80070003, 0x80240003, 0x80ff0001, 0x03000002, 0x80070003,
+-    0x80240000, 0x81240003, 0x03000002, 0x80080002, 0xa1000001, 0xa0000008,
+-    0x04000058, 0x80080002, 0x80ff0002, 0xa0000002, 0xa0000003, 0x0300000b,
+-    0x80080003, 0x80550002, 0x80aa0002, 0x0300000b, 0x80080003, 0x80000002,
+-    0x80ff0003, 0x0300000b, 0x80080003, 0x80ff0003, 0xa0000003, 0x0200000f,
+-    0x80080003, 0x80ff0003, 0x03000005, 0x80080003, 0x80ff0003, 0xa0000009,
+-    0x0200000e, 0x80080003, 0x80ff0003, 0x03000005, 0x80080003, 0x80ff0003,
+-    0xa0000000, 0x03000002, 0x80010004, 0xa0550000, 0xa1000000, 0x0300000b,
+-    0x80010004, 0x80000004, 0xa000000a, 0x03000002, 0x80020004, 0x80ff0003,
+-    0xa1000000, 0x02000006, 0x80040004, 0x80000004, 0x03000005, 0x80020004,
+-    0x81550004, 0x80aa0004, 0x03000005, 0x80020004, 0x80550004, 0xa000000b,
+-    0x0200000e, 0x80020004, 0x80550004, 0x02000001, 0x80020004, 0x81550004,
+-    0x03000002, 0x80020004, 0x80550004, 0xa0000003, 0x03000005, 0x80010004,
+-    0x80000004, 0x80550004, 0x03000002, 0x80010004, 0xa0000000, 0x80000004,
+-    0x02000006, 0x80080003, 0x80ff0003, 0x03000005, 0x80080003, 0x80000004,
+-    0x80ff0003, 0x0200000f, 0x80080003, 0x80ff0003, 0x03000005, 0x80080003,
+-    0x80ff0003, 0xa000000c, 0x0200000e, 0x80080003, 0x80ff0003, 0x02000001,
+-    0x80070004, 0x80ff0003, 0x03000005, 0x80070004, 0x80240002, 0x80240004,
+-    0x04000058, 0x80070002, 0x81ff0002, 0x80240004, 0x80240002, 0x03000005,
+-    0x80070002, 0x80240002, 0x80ff0001, 0x04000058, 0x80070004, 0x81240003,
+-    0xa0240004, 0xa024000d, 0x03000005, 0x80070005, 0xa0aa0000, 0x80240003,
+-    0x04000058, 0x80070003, 0x81240004, 0x80240003, 0x80240005, 0x03000002,
+-    0x80070002, 0x80240002, 0x80240003, 0x02000001, 0x80070001, 0x80240002,
+-    0x0000002a, 0x0000002b, 0x02000001, 0x80070002, 0x80240001, 0x0300000b,
+-    0x80070002, 0x80240002, 0xa0240004, 0x02000001, 0x80070001, 0x80240002,
+-    0x03000002, 0x80080001, 0xa0000001, 0xa000000e, 0x04000058, 0x80080001,
+-    0x80ff0001, 0xa0000002, 0xa0000003, 0x02050029, 0x80ff0001, 0x81ff0001,
+-    0x02000001, 0x80070001, 0x80240000, 0x0000002a, 0x03000002, 0x80010000,
+-    0xa0000001, 0xa000000f, 0x04000058, 0x80010000, 0x80000000, 0xa0000002,
+-    0xa0000003, 0x02050029, 0x80000000, 0x81000000, 0x0200000f, 0x80010000,
+-    0x80000002, 0x0200000f, 0x80020000, 0x80550002, 0x0200000f, 0x80040000,
+-    0x80aa0002, 0x03000005, 0x80070000, 0x80240000, 0xa0240010, 0x0200000e,
+-    0x80010002, 0x80000000, 0x0200000e, 0x80020002, 0x80550000, 0x0200000e,
+-    0x80040002, 0x80aa0000, 0x03000005, 0x80070000, 0x80240002, 0xa0000000,
+-    0x0300000b, 0x80080000, 0x80550000, 0x80aa0000, 0x0300000b, 0x80080000,
+-    0x80000000, 0x80ff0000, 0x0300000b, 0x80080000, 0x80ff0000, 0xa000000a,
+-    0x02000006, 0x80080000, 0x80ff0000, 0x03000005, 0x80080000, 0xa0550000,
+-    0x80ff0000, 0x0300000a, 0x80080000, 0x80ff0000, 0xa0000003, 0x03000005,
+-    0x80070000, 0x80240000, 0x80ff0000, 0x02000001, 0x80070001, 0x80240000,
+-    0x0000002a, 0x0000002b, 0x0000002b, 0x02000001, 0x80070000, 0x80240001,
+-    0x02000001, 0x80080000, 0xa0000003, 0x02000001, 0x800f0800, 0x80e40000,
+-    0x0000ffff,
++    0xa00f0802, 0x0200001f, 0x90000000, 0xa00f0801, 0x0200001f, 0x90000000,
++    0xa00f0800, 0x03000042, 0x800f0000, 0x90040000, 0xa0e40800, 0x03000005,
++    0x80070001, 0xa0aa0000, 0x80240000, 0x04000058, 0x80080001, 0xa1ff0000,
++    0xa0000002, 0xa0000003, 0x02050029, 0x80ff0001, 0x81ff0001, 0x03000042,
++    0x800f0002, 0x90040000, 0xa0e40801, 0x0300000b, 0x80070002, 0x80240002,
++    0xa0240004, 0x02000001, 0x80170003, 0x80240002, 0x03000005, 0x80070003,
++    0x80240003, 0xa0240005, 0x03000002, 0x80070003, 0x80240003, 0xa0240006,
++    0x02000013, 0x800f0004, 0x80240003, 0x03000002, 0x80070003, 0x80240003,
++    0x81e40004, 0x03000005, 0x80070003, 0x80240003, 0xa0240007, 0x03000002,
++    0x80080001, 0x81ff0000, 0xa0000003, 0x03000005, 0x80070003, 0x80240003,
++    0x80ff0001, 0x03000002, 0x80070003, 0x80240000, 0x81240003, 0x02000001,
++    0x80070004, 0x80240003, 0x04000058, 0x80080002, 0xa1550001, 0xa0000002,
++    0xa0000003, 0x02050029, 0x80ff0002, 0x81ff0002, 0x03000042, 0x800f0005,
++    0x90040000, 0xa0e40802, 0x03000002, 0x80070003, 0x80240003, 0x80240005,
++    0x02000001, 0x80070004, 0x80240003, 0x0000002a, 0x0000002b, 0x03000002,
++    0x80080002, 0xa1000001, 0xa0000008, 0x04000058, 0x80080002, 0x80ff0002,
++    0xa0000002, 0xa0000003, 0x0300000b, 0x80010003, 0x80550002, 0x80aa0002,
++    0x0300000b, 0x80010003, 0x80000002, 0x80000003, 0x0300000b, 0x80010003,
++    0x80000003, 0xa0000003, 0x0200000f, 0x80010003, 0x80000003, 0x03000005,
++    0x80010003, 0x80000003, 0xa0000009, 0x0200000e, 0x80010003, 0x80000003,
++    0x03000005, 0x80010003, 0x80000003, 0xa0000000, 0x03000002, 0x80020003,
++    0xa0550000, 0xa1000000, 0x0300000b, 0x80020003, 0x80550003, 0xa000000a,
++    0x03000002, 0x80040003, 0x80000003, 0xa1000000, 0x02000006, 0x80080003,
++    0x80550003, 0x03000005, 0x80040003, 0x81aa0003, 0x80ff0003, 0x03000005,
++    0x80040003, 0x80aa0003, 0xa000000b, 0x0200000e, 0x80040003, 0x80aa0003,
++    0x02000001, 0x80040003, 0x81aa0003, 0x03000002, 0x80040003, 0x80aa0003,
++    0xa0000003, 0x03000005, 0x80020003, 0x80550003, 0x80aa0003, 0x03000002,
++    0x80020003, 0xa0000000, 0x80550003, 0x02000006, 0x80010003, 0x80000003,
++    0x03000005, 0x80010003, 0x80550003, 0x80000003, 0x0200000f, 0x80010003,
++    0x80000003, 0x03000005, 0x80010003, 0x80000003, 0xa000000c, 0x0200000e,
++    0x80010003, 0x80000003, 0x02000001, 0x80070003, 0x80000003, 0x03000005,
++    0x80070003, 0x80240002, 0x80240003, 0x04000058, 0x80070002, 0x81ff0002,
++    0x80240003, 0x80240002, 0x03000005, 0x80070002, 0x80240002, 0x80ff0001,
++    0x02000001, 0x80070003, 0x80240004, 0x04000058, 0x80070003, 0x81240003,
++    0xa0240004, 0xa024000d, 0x02000001, 0x80070005, 0x80240004, 0x03000005,
++    0x80070005, 0xa0aa0000, 0x80240005, 0x04000058, 0x80070003, 0x81240003,
++    0x80240004, 0x80240005, 0x03000002, 0x80070002, 0x80240002, 0x80240003,
++    0x02000001, 0x80070001, 0x80240002, 0x0000002a, 0x0000002b, 0x02000001,
++    0x80070002, 0x80240001, 0x0300000b, 0x80070002, 0x80240002, 0xa0240004,
++    0x02000001, 0x80070001, 0x80240002, 0x03000002, 0x80080001, 0xa0000001,
++    0xa000000e, 0x04000058, 0x80080001, 0x80ff0001, 0xa0000002, 0xa0000003,
++    0x02050029, 0x80ff0001, 0x81ff0001, 0x02000001, 0x80070001, 0x80240000,
++    0x0000002a, 0x03000002, 0x80010000, 0xa0000001, 0xa000000f, 0x04000058,
++    0x80010000, 0x80000000, 0xa0000002, 0xa0000003, 0x02050029, 0x80000000,
++    0x81000000, 0x0200000f, 0x80010000, 0x80000002, 0x0200000f, 0x80020000,
++    0x80550002, 0x0200000f, 0x80040000, 0x80aa0002, 0x03000005, 0x80070000,
++    0x80240000, 0xa0240010, 0x0200000e, 0x80010002, 0x80000000, 0x0200000e,
++    0x80020002, 0x80550000, 0x0200000e, 0x80040002, 0x80aa0000, 0x03000005,
++    0x80070000, 0x80240002, 0xa0000000, 0x0300000b, 0x80080000, 0x80550000,
++    0x80aa0000, 0x0300000b, 0x80080000, 0x80000000, 0x80ff0000, 0x0300000b,
++    0x80080000, 0x80ff0000, 0xa000000a, 0x02000006, 0x80080000, 0x80ff0000,
++    0x03000005, 0x80080000, 0xa0550000, 0x80ff0000, 0x0300000a, 0x80080000,
++    0x80ff0000, 0xa0000003, 0x03000005, 0x80070000, 0x80240000, 0x80ff0000,
++    0x02000001, 0x80070001, 0x80240000, 0x0000002a, 0x0000002b, 0x0000002b,
++    0x02000001, 0x80070000, 0x80240001, 0x02000001, 0x80080000, 0xa0000003,
++    0x02000001, 0x800f0800, 0x80e40000, 0x0000ffff,
+ };
+ 
+ } // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/hdr_pipeline.cpp b/src/d3d9/hdr/hdr_pipeline.cpp
+index ae13eb0..1aeb08f 100644
+--- a/src/d3d9/hdr/hdr_pipeline.cpp
++++ b/src/d3d9/hdr/hdr_pipeline.cpp
+@@ -13,6 +13,7 @@
+ #include "d3d9/hdr/display_luminance.h"
+ #include "d3d9/hdr/hdr_shaders.h"
+ #include "d3d9/hdr/highlights.h"
++#include "d3d9/hdr/hud_lights.h"
+ #include "diagnostics/log.h"
+ #include "game/core/game_profile.h"
+ #include "patch/memory_access.h"
+@@ -72,8 +73,8 @@ struct VkHdrMetadata { // VkHdrMetadataEXT
+ 
+ enum Slot : std::size_t {
+     kGetSwapChain = 14, kGetBackBuffer = 18, kCreateTexture = 23,
+-    kCreateRenderTarget = 28, kStretchRect = 34, kSetRenderTarget = 37,
+-    kGetRenderTarget = 38, kSetDepthStencilSurface = 39,
++    kCreateRenderTarget = 28, kStretchRect = 34, kColorFill = 35,
++    kSetRenderTarget = 37, kGetRenderTarget = 38, kSetDepthStencilSurface = 39,
+     kGetDepthStencilSurface = 40, kClear = 43, kSetRenderState = 57,
+     kGetRenderState = 58, kCreateStateBlock = 59, kGetTexture = 64,
+     kSetTexture = 65, kSetSamplerState = 69, kDrawPrimitive = 81,
+@@ -112,6 +113,7 @@ struct Objects {
+     IDirect3DTexture9* picture{};  // HUD-less FP16 picture of this frame
+     IDirect3DTexture9* snapshot{}; // both layers, as the game last copied them
+     IDirect3DTexture9* scratch{};
++    IDirect3DTexture9* lights{};   // the HUD's light above its white (hud_lights.h)
+     IDirect3DStateBlock9* state{};
+     IDirect3DPixelShader9* copyShader{};
+     IDirect3DPixelShader9* outputShader{};
+@@ -132,6 +134,7 @@ ULONG OwnedReferences() {
+          {static_cast<const void*>(g_objects.picture),
+           static_cast<const void*>(g_objects.snapshot),
+           static_cast<const void*>(g_objects.scratch),
++          static_cast<const void*>(g_objects.lights),
+           static_cast<const void*>(g_objects.state),
+           static_cast<const void*>(g_objects.copyShader),
+           static_cast<const void*>(g_objects.outputShader),
+@@ -148,13 +151,14 @@ ULONG OwnedReferences() {
+           static_cast<const void*>(g_objects.boostShader)}) {
+         count += object != nullptr;
+     }
+-    return count + highlights::OwnedReferences();
++    return count + highlights::OwnedReferences() + hud_lights::OwnedReferences();
+ }
+ 
+ void ReleaseObjects() {
+     Release(g_objects.picture);
+     Release(g_objects.snapshot);
+     Release(g_objects.scratch);
++    Release(g_objects.lights);
+     Release(g_objects.state);
+     Release(g_objects.copyShader);
+     Release(g_objects.outputShader);
+@@ -167,6 +171,7 @@ void ReleaseObjects() {
+     Release(g_objects.limitsShader);
+     Release(g_objects.boostShader);
+     highlights::ReleaseMarked();
++    hud_lights::ReleaseVariants();
+ }
+ 
+ // The game makes its presentation-side targets first, then the screen-size R32F
+@@ -180,6 +185,9 @@ IDirect3DSurface9* g_snapshotOf{};   // the 8-bit copy g_objects.snapshot stands
+ IDirect3DSurface9* g_finalSurface{}; // what it last copied to the back buffer
+ bool g_hasPicture{};                 // g_objects.picture belongs to this frame
+ bool g_hudDrawn{};                   // something is on the HUD layer
++bool g_lightsLive{};                 // g_objects.lights belongs to the HUD layer
++bool g_lightsBound{};                // and is the second render target
++bool g_coveringLights{};             // the overlay is being drawn on it
+ bool g_colorSpaceSet{};
+ float g_metadataPeak{};
+ float g_metadataPaper{};
+@@ -326,9 +334,9 @@ IDirect3DPixelShader9* Shader(IDirect3DDevice9* device,
+     return shader;
+ }
+ 
+-IDirect3DTexture9* Fp16Texture(IDirect3DDevice9* device,
+-                               IDirect3DTexture9*& texture, UINT width,
+-                               UINT height) {
++IDirect3DTexture9* TargetTexture(IDirect3DDevice9* device,
++                                 IDirect3DTexture9*& texture, UINT width,
++                                 UINT height, D3DFORMAT format) {
+     if (texture) {
+         D3DSURFACE_DESC description{};
+         texture->GetLevelDesc(0, &description);
+@@ -339,10 +347,11 @@ IDirect3DTexture9* Fp16Texture(IDirect3DDevice9* device,
+     if (!texture) {
+         const HRESULT result = Raw(
+             device, kCreateTexture, width, height, 1u,
+-            static_cast<DWORD>(D3DUSAGE_RENDERTARGET), kFp16, D3DPOOL_DEFAULT,
++            static_cast<DWORD>(D3DUSAGE_RENDERTARGET), format, D3DPOOL_DEFAULT,
+             &texture, static_cast<HANDLE*>(nullptr));
+         if (FAILED(result)) {
+-            LogError("HDR: %ux%u FP16 texture failed: 0x%08lX", width, height,
++            LogError("HDR: %ux%u texture of format %u failed: 0x%08lX", width,
++                     height, static_cast<unsigned>(format),
+                      static_cast<unsigned long>(result));
+             texture = nullptr;
+         }
+@@ -350,6 +359,12 @@ IDirect3DTexture9* Fp16Texture(IDirect3DDevice9* device,
+     return texture;
+ }
+ 
++IDirect3DTexture9* Fp16Texture(IDirect3DDevice9* device,
++                               IDirect3DTexture9*& texture, UINT width,
++                               UINT height) {
++    return TargetTexture(device, texture, width, height, kFp16);
++}
++
+ IDirect3DTexture9* TextureOf(IDirect3DSurface9* surface) {
+     void* texture = nullptr;
+     return surface && SUCCEEDED(surface->GetContainer(
+@@ -357,6 +372,84 @@ IDirect3DTexture9* TextureOf(IDirect3DSurface9* surface) {
+         ? static_cast<IDirect3DTexture9*>(texture) : nullptr;
+ }
+ 
++// ---- The HUD's light above its white (hud_lights.h) ----
++
++struct {
++    DWORD writeMask{};
++    std::array<float, 4> constant{};
++} g_beforeLights{};
++
++void UnbindLights(IDirect3DDevice9* device) {
++    if (!g_lightsBound) return;
++    g_lightsBound = false;
++    Raw(device, kSetRenderTarget, DWORD{1}, static_cast<IDirect3DSurface9*>(nullptr));
++    WriteState(device, D3DRS_COLORWRITEENABLE1, g_beforeLights.writeMask);
++    Raw(device, kSetPixelShaderConstantF, hud_lights::kShareConstant,
++        static_cast<const float*>(g_beforeLights.constant.data()), 1u);
++}
++
++// Puts the second target beside the HUD layer once something shines on it.
++bool BindLights(IDirect3DDevice9* device) {
++    if (g_lightsBound) return true;
++    if (!g_lightsLive && hud_lights::CurrentShare() <= 0.0f) return false;
++    IDirect3DTexture9* const texture = TargetTexture(
++        device, g_objects.lights, g_sceneWidth, g_sceneHeight, D3DFMT_A8R8G8B8);
++    if (!texture) return false;
++    IDirect3DSurface9* surface{};
++    texture->GetSurfaceLevel(0, &surface);
++    if (!g_lightsLive) {
++        g_lightsLive = SUCCEEDED(Raw(device, kColorFill, surface,
++                                     static_cast<const RECT*>(nullptr), D3DCOLOR{0}));
++    }
++    g_lightsBound = g_lightsLive &&
++        SUCCEEDED(Raw(device, kSetRenderTarget, DWORD{1}, surface));
++    Release(surface);
++    if (!g_lightsBound) return false;
++    g_beforeLights.writeMask = ReadState(device, D3DRS_COLORWRITEENABLE1);
++    Raw(device, kGetPixelShaderConstantF, hud_lights::kShareConstant,
++        g_beforeLights.constant.data(), 1u);
++    return true;
++}
++
++IDirect3DPixelShader9* LightsShader(IDirect3DDevice9* device,
++                                    IDirect3DPixelShader9* shader) {
++    bool known = false;
++    IDirect3DPixelShader9* variant = hud_lights::Variant(shader, known);
++    if (known || !shader) return variant;
++    const std::vector<DWORD> code = hud_lights::VariantBytecode(shader);
++    const HRESULT result = code.empty()
++        ? E_NOTIMPL : Raw(device, kCreatePixelShader, code.data(), &variant);
++    if (FAILED(result)) {
++        variant = nullptr;
++        LogWarning("HDR: a HUD shader can't carry extra light: 0x%08lX",
++                   static_cast<unsigned long>(result));
++    }
++    hud_lights::AddVariant(shader, variant);
++    return variant;
++}
++
++// A HUD draw while the second target is there.
++template <typename Draw>
++HRESULT DrawWithLights(IDirect3DDevice9* device, const Draw& draw) {
++    IDirect3DPixelShader9* shader{};
++    Raw(device, kGetPixelShader, &shader);
++    IDirect3DPixelShader9* const variant = LightsShader(device, shader);
++    // Without a variant nothing is written there
++    WriteState(device, D3DRS_COLORWRITEENABLE1, variant ? g_blend.writeMask & 7u : 0u);
++    if (variant) {
++        const float share = hud_lights::CurrentShare();
++        const float constant[]{share, share, share, 1.0f};
++        Raw(device, kSetPixelShaderConstantF, hud_lights::kShareConstant,
++            static_cast<const float*>(constant), 1u);
++        Raw(device, kSetPixelShader, variant);
++    }
++    const HRESULT result = draw();
++    if (variant) Raw(device, kSetPixelShader, shader);
++    WriteState(device, D3DRS_COLORWRITEENABLE1, 0u);
++    Release(shader);
++    return result;
++}
++
+ // Draws one full-target triangle strip and puts every state back.
+ bool DrawQuad(IDirect3DDevice9* device, IDirect3DSurface9* target,
+               IDirect3DPixelShader9* shader,
+@@ -365,6 +458,7 @@ bool DrawQuad(IDirect3DDevice9* device, IDirect3DSurface9* target,
+               D3DTEXTUREFILTERTYPE filter = D3DTEXF_POINT) {
+     D3DSURFACE_DESC description{};
+     if (!shader || !Describe(target, description)) return false;
++    UnbindLights(device);
+     if (!g_objects.state) {
+         if (FAILED(Raw(device, kCreateStateBlock, D3DSBT_ALL, &g_objects.state))) {
+             g_objects.state = nullptr;
+@@ -466,6 +560,7 @@ bool BeginHud(IDirect3DDevice9* device, IDirect3DSurface9* source,
+     g_hudSurface = hud;
+     g_hasPicture = true;
+     g_hudDrawn = false;
++    g_lightsLive = false;
+     IDirect3DSurface9* target{};
+     Raw(device, kGetRenderTarget, DWORD{0}, &target);
+     NoteTarget(device, target);
+@@ -483,9 +578,11 @@ bool MergeLayers(IDirect3DDevice9* device, IDirect3DSurface9* hud,
+     if (merged && ui) {
+         IDirect3DSurface9* surface{};
+         merged->GetSurfaceLevel(0, &surface);
++        const bool lights = g_lightsLive && hud == g_hudSurface;
+         const float constants[]{
+-            1, 1, HudGain(Levels()), 1, kEncodeNothing, 0, 0, 0};
+-        IDirect3DBaseTexture9* const layers[]{ui, g_objects.picture};
++            1, 1, HudGain(Levels()), 1, kEncodeNothing, lights ? 1.0f : 0.0f, 0, 0};
++        IDirect3DBaseTexture9* const layers[]{
++            ui, g_objects.picture, lights ? g_objects.lights : nullptr};
+         drawn = DrawQuad(device, surface,
+                          Shader(device, g_objects.outputShader, bytecode::kOutput),
+                          layers, constants);
+@@ -595,12 +692,15 @@ void Present(IDirect3DDevice9* device) {
+             Release(copy);
+         }
+     }
++    const bool lights = layered && g_lightsLive;
+     const float paper = settings.hdrPaperWhite / kScRgbNits;
+     const float constants[]{
+         paper, settings.hdrPeak / kScRgbNits, HudGain(settings), layered ? 1.0f : 0.0f,
+-        g_status == Status::Hdr ? kEncodeScRgb : kEncodeSdr, 0, 0, 0};
++        g_status == Status::Hdr ? kEncodeScRgb : kEncodeSdr,
++        lights ? 1.0f : 0.0f, 0, 0};
+     IDirect3DBaseTexture9* const textures[]{
+-        ui, layered ? g_objects.picture : nullptr};
++        ui, layered ? g_objects.picture : nullptr,
++        lights ? g_objects.lights : nullptr};
+     if (ui) {
+         (void)DrawQuad(device, backBuffer,
+                        Shader(device, g_objects.outputShader, bytecode::kOutput),
+@@ -680,6 +780,7 @@ HRESULT STDMETHODCALLTYPE StretchRectHook(
+         IDirect3DSurface9* snapshot{};
+         if (source == g_snapshotOf) g_objects.snapshot->GetSurfaceLevel(0, &snapshot);
+         g_internal = true;
++        UnbindLights(self);
+         RestoreCoverageStates(self);
+         const bool begun = BeginHud(self, snapshot ? snapshot : source, destination);
+         g_internal = false;
+@@ -712,6 +813,7 @@ HRESULT STDMETHODCALLTYPE StretchRectHook(
+ 
+ HRESULT STDMETHODCALLTYPE SetRenderTargetHook(
+     IDirect3DDevice9* self, DWORD index, IDirect3DSurface9* surface) {
++    if (self == g_device && !g_internal) UnbindLights(self);
+     const HRESULT result = Raw(self, kSetRenderTarget, index, surface);
+     if (self == g_device && index == 0 && SUCCEEDED(result) && !g_internal) {
+         if (surface && surface == g_snapshotOf) g_snapshotOf = nullptr;
+@@ -724,7 +826,11 @@ HRESULT STDMETHODCALLTYPE ClearHook(
+     IDirect3DDevice9* self, DWORD count, const D3DRECT* rects, DWORD flags,
+     D3DCOLOR color, float depth, DWORD stencil) {
+     // A cleared HUD surface hides the picture
+-    if (g_targetIsHud && (flags & D3DCLEAR_TARGET)) color |= 0xFF000000u;
++    if (g_targetIsHud && (flags & D3DCLEAR_TARGET)) {
++        color |= 0xFF000000u;
++        UnbindLights(self);
++        g_lightsLive = false;
++    }
+     return Raw(self, kClear, count, rects, flags, color, depth, stencil);
+ }
+ 
+@@ -761,7 +867,10 @@ HRESULT STDMETHODCALLTYPE CreatePixelShaderHook(
+     if (FAILED(result)) {
+         result = Raw(self, kCreatePixelShader, function, output);
+     }
+-    if (SUCCEEDED(result) && output) highlights::OnShaderCreated(*output, function);
++    if (SUCCEEDED(result) && output) {
++        highlights::OnShaderCreated(*output, function);
++        hud_lights::OnShaderCreated(*output);
++    }
+     return result;
+ }
+ 
+@@ -806,6 +915,7 @@ template <typename Draw>
+ bool DrawPicture(IDirect3DDevice9* device, const Draw& draw, HRESULT& result) {
+     IDirect3DSurface9* hud{};
+     Raw(device, kGetRenderTarget, DWORD{0}, &hud);
++    UnbindLights(device);
+     RestoreCoverageStates(device);
+     bool ready = Fp16Texture(device, g_objects.picture, g_sceneWidth,
+                              g_sceneHeight) != nullptr;
+@@ -1082,7 +1192,11 @@ HRESULT DrawBoosted(IDirect3DDevice9* device, const Draw& draw) {
+ 
+ template <typename Draw>
+ __forceinline HRESULT DrawHook(IDirect3DDevice9* device, const Draw& draw) {
+-    if (g_internal || device != g_device) return draw();
++    if (g_internal || device != g_device) {
++        // Only what it covers counts there. ImGui has set its states by now.
++        if (g_coveringLights) WriteState(device, D3DRS_SRCBLEND, D3DBLEND_ZERO);
++        return draw();
++    }
+     HRESULT result = D3D_OK;
+     if (highlights::Active()) {
+         if (g_boostDone) ObserveSun(device); // comes after the composite
+@@ -1099,7 +1213,7 @@ __forceinline HRESULT DrawHook(IDirect3DDevice9* device, const Draw& draw) {
+ 
+     g_hudDrawn = true;
+     ApplyCoverageStates(device);
+-    result = draw();
++    result = BindLights(device) ? DrawWithLights(device, draw) : draw();
+     if (!g_blend.enable && (g_blend.writeMask & 7u)) {
+         g_internal = true;
+         Redraw(device, Shader(device, g_objects.oneShader, bytecode::kOne),
+@@ -1156,6 +1270,9 @@ void ForgetFrame() {
+     g_finalSurface = nullptr;
+     g_hasPicture = false;
+     g_hudDrawn = false;
++    g_lightsLive = false;
++    g_lightsBound = false;
++    g_coveringLights = false;
+     g_targetIsHudSurface = false;
+     g_targetIsHud = false;
+     g_targetIsFp16 = false;
+@@ -1262,6 +1379,7 @@ void Install(IDirect3DDevice9* device) {
+ 
+ void BeforeOverlay(IDirect3DDevice9* device) {
+     if (!g_backBufferIsFp16 || device != g_device) return;
++    UnbindLights(device);
+     RestoreCoverageStates(device);
+     g_targetIsHud = false;
+     g_internal = true;
+@@ -1272,6 +1390,19 @@ void BeforeOverlay(IDirect3DDevice9* device) {
+     }
+ }
+ 
++bool BeginLightsOverlay(IDirect3DDevice9* device) {
++    if (device != g_device || !g_overlayRedirected || !g_lightsLive ||
++        g_finalSurface != g_hudSurface) return false;
++    IDirect3DSurface9* surface{};
++    g_objects.lights->GetSurfaceLevel(0, &surface);
++    g_coveringLights =
++        SUCCEEDED(Raw(device, kSetRenderTarget, DWORD{0}, surface));
++    Release(surface);
++    return g_coveringLights;
++}
++
++void EndLightsOverlay() { g_coveringLights = false; }
++
+ void AfterOverlay(IDirect3DDevice9* device) {
+     if (!g_backBufferIsFp16 || device != g_device) return;
+     g_internal = true;
+@@ -1286,13 +1417,16 @@ void AfterOverlay(IDirect3DDevice9* device) {
+     g_overlayRedirected = false;
+     g_finalSurface = nullptr;
+     g_hasPicture = false;
++    g_lightsLive = false;
+     g_boostDone = false;
+     highlights::BeginFrame(Levels(), g_status == Status::Hdr);
++    hud_lights::BeginFrame(Levels(), g_status == Status::Hdr);
+     ReadBlendStates(device);
+ }
+ 
+ void BeforeDeviceReset(IDirect3DDevice9* device) {
+     if (device != g_device) return;
++    UnbindLights(device);
+     ReleaseObjects();
+     ForgetFrame();
+     g_colorSpaceSet = false;
+@@ -1309,6 +1443,7 @@ bool OnDeviceReleased(IDirect3DDevice9* device, ULONG references,
+         device->AddRef(); // so the last Release goes through the hooks
+         ReleaseObjects();
+         highlights::ForgetShaders();
++        hud_lights::ForgetVariants();
+         device->Release();
+         return true;
+     }
+@@ -1317,6 +1452,7 @@ bool OnDeviceReleased(IDirect3DDevice9* device, ULONG references,
+         ForgetFrame();
+         g_objects = {};
+         highlights::ForgetShaders();
++        hud_lights::ForgetVariants();
+     }
+     return false;
+ }
+diff --git a/src/d3d9/hdr/hdr_pipeline.h b/src/d3d9/hdr/hdr_pipeline.h
+index 7f5ae2f..acde7b8 100644
+--- a/src/d3d9/hdr/hdr_pipeline.h
++++ b/src/d3d9/hdr/hdr_pipeline.h
+@@ -48,6 +48,10 @@ void Install(IDirect3DDevice9* device);
+ // Around the overlay in Present. The overlay draws onto the HUD layer.
+ void BeforeOverlay(IDirect3DDevice9* device);
+ void AfterOverlay(IDirect3DDevice9* device);
++// The overlay must also hide the light that parts of the HUD have above white
++// (hud_lights.h). When this returns true, draw it once more and call the other.
++bool BeginLightsOverlay(IDirect3DDevice9* device);
++void EndLightsOverlay();
+ 
+ void BeforeDeviceReset(IDirect3DDevice9* device);
+ // Drops our objects once nothing but us (and the overlay) keeps the device.
+diff --git a/src/d3d9/hdr/highlights.cpp b/src/d3d9/hdr/highlights.cpp
+index a0c253f..a83f9d1 100644
+--- a/src/d3d9/hdr/highlights.cpp
++++ b/src/d3d9/hdr/highlights.cpp
+@@ -1,6 +1,6 @@
+ #include "d3d9/hdr/highlights.h"
+ 
+-#include "d3d9/hdr/shader_tokens.h"
++#include "d3d9/hdr/shader_code.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -111,47 +111,6 @@ void Release(const std::vector<Shader::Marked>& marked) {
+ 
+ // ---- Marks ----
+ 
+-struct Code {
+-    std::vector<DWORD> tokens;
+-    std::size_t end{};
+-    unsigned temps{};
+-    std::array<bool, kConstantCount> constantsUsed{};
+-};
+-
+-std::optional<Code> Read(IDirect3DPixelShader9* shader) {
+-    Code code;
+-    UINT bytes = 0;
+-    if (FAILED(shader->GetFunction(nullptr, &bytes)) || bytes < 8u) return {};
+-    code.tokens.resize(bytes / sizeof(DWORD));
+-    if (FAILED(shader->GetFunction(code.tokens.data(), &bytes))) return {};
+-    const std::vector<DWORD>& tokens = code.tokens;
+-    for (std::size_t i = 1u; i < tokens.size();) {
+-        if (tokens[i] == kEnd) {
+-            code.end = i;
+-            return code;
+-        }
+-        const DWORD opcode = tokens[i] & 0xFFFFu;
+-        const std::size_t size = InstructionLength(tokens[i]);
+-        if (i + size >= tokens.size()) break;
+-        if (opcode != kOpComment) {
+-            const std::size_t last = opcode == kOpDef ? 1u : size - 1u;
+-            for (std::size_t p = opcode == kOpDcl ? 2u : 1u; p <= last; ++p) {
+-                const DWORD token = tokens[i + p];
+-                if (!(token & kParameter)) continue;
+-                const DWORD index = RegisterIndex(token);
+-                if (RegisterType(token) == kTypeTemp) {
+-                    code.temps = (std::max)(code.temps, unsigned(index) + 1u);
+-                } else if (RegisterType(token) == kTypeConst &&
+-                           index < kConstantCount) {
+-                    code.constantsUsed[index] = true;
+-                }
+-            }
+-        }
+-        i += size;
+-    }
+-    return {};
+-}
+-
+ // Takes a constant register the shader does not use and defines it.
+ DWORD Define(Code& code, float x, float y, float z, float w) {
+     for (DWORD index = kConstantCount; index-- > 0u;) {
+diff --git a/src/d3d9/hdr/hud_lights.cpp b/src/d3d9/hdr/hud_lights.cpp
+new file mode 100644
+index 0000000..1fed780
+--- /dev/null
++++ b/src/d3d9/hdr/hud_lights.cpp
+@@ -0,0 +1,129 @@
++#include "d3d9/hdr/hud_lights.h"
++
++#include "d3d9/hdr/shader_code.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <mutex>
++#include <optional>
++#include <unordered_map>
++#include <utility>
++
++namespace novafix::d3d9::hdr {
++namespace {
++
++std::array<float, 3> g_shares{}; // by HudLight
++HudLight g_light{HudLight::None};
++
++// The game may create shaders on another thread than the one that draws.
++std::mutex g_mutex;
++std::unordered_map<IDirect3DPixelShader9*, IDirect3DPixelShader9*> g_variants;
++std::atomic<ULONG> g_owned{};
++
++// Call without the lock: a Release can come back to us through the device's.
++void Release(IDirect3DPixelShader9* variant) {
++    if (!variant) return;
++    --g_owned;
++    variant->Release();
++}
++
++} // namespace
++
++bool Shines(HudLight light) {
++    return g_shares[static_cast<std::size_t>(light)] > 0.0f;
++}
++
++void SetHudLight(HudLight light) { g_light = light; }
++
++namespace hud_lights {
++
++std::vector<DWORD> VariantBytecode(IDirect3DPixelShader9* shader) {
++    using namespace shaders;
++    std::optional<Code> code = shader ? Read(shader) : std::nullopt;
++    if (!code || code->tokens[0] != kPixelShader30 || code->temps >= kTempCount ||
++        code->constantsUsed[kShareConstant]) return {};
++    const DWORD result = Register(kTypeTemp, code->temps);
++    constexpr DWORD kRegister = 0x7FFFFFFFu & ~0x0FFF0000u; // type and index
++    for (std::size_t i = 1u; i < code->end; i += InstructionLength(code->tokens[i])) {
++        const DWORD opcode = code->tokens[i] & 0xFFFFu;
++        if (opcode == kOpComment || opcode == kOpDef || opcode == kOpDcl) continue;
++        for (std::size_t p = 1u; p < InstructionLength(code->tokens[i]); ++p) {
++            DWORD& token = code->tokens[i + p];
++            if (!(token & kParameter) || RegisterType(token) != kTypeColorOut) continue;
++            if (RegisterIndex(token) != 0u) return {};
++            token = (token & ~kRegister) | result;
++        }
++    }
++    code->tokens.resize(code->end);
++    code->tokens.insert(code->tokens.end(), {
++        Instruction(kOpMov, 2u), Register(kTypeColorOut, 0u) | kMaskAll,
++        result | kSwizzleXyzw,
++        // The HUD layer has no more than white of it either
++        Instruction(kOpMov, 2u), result | kMaskAll | kSaturate, result | kSwizzleXyzw,
++        Instruction(kOpMul, 3u), Register(kTypeColorOut, 1u) | kMaskAll,
++        result | kSwizzleXyzw, Register(kTypeConst, kShareConstant) | kSwizzleXyzw,
++        kEnd});
++    return std::move(code->tokens);
++}
++
++IDirect3DPixelShader9* Variant(IDirect3DPixelShader9* shader, bool& known) {
++    const std::lock_guard lock(g_mutex);
++    const auto found = g_variants.find(shader);
++    known = found != g_variants.end();
++    return known ? found->second : nullptr;
++}
++
++void AddVariant(IDirect3DPixelShader9* shader, IDirect3DPixelShader9* variant) {
++    if (variant) ++g_owned;
++    const std::lock_guard lock(g_mutex);
++    g_variants[shader] = variant;
++}
++
++void OnShaderCreated(IDirect3DPixelShader9* shader) {
++    IDirect3DPixelShader9* stale{};
++    {
++        const std::lock_guard lock(g_mutex);
++        const auto old = g_variants.find(shader);
++        if (old == g_variants.end()) return;
++        stale = old->second;
++        g_variants.erase(old);
++    }
++    Release(stale);
++}
++
++ULONG OwnedReferences() { return g_owned; }
++
++void ReleaseVariants() {
++    std::unordered_map<IDirect3DPixelShader9*, IDirect3DPixelShader9*> all;
++    {
++        const std::lock_guard lock(g_mutex);
++        all.swap(g_variants);
++    }
++    for (const auto& [shader, variant] : all) Release(variant);
++}
++
++void ForgetVariants() {
++    const std::lock_guard lock(g_mutex);
++    g_variants.clear();
++    g_owned = 0;
++}
++
++void BeginFrame(const settings::GraphicsSettings& settings, bool hdrRunning) {
++    // Strengths are factors on light, the HUD mixes in gamma space. A part's
++    // white may just reach the peak: everything darker in it is scaled alike,
++    // so its shading stays.
++    const float room = settings.hdrPeak / settings.hdrHudBrightness;
++    const auto share = [&](float strength) {
++        const float light = hdrRunning ? (std::min)(strength, room) : 1.0f;
++        return (std::max)(std::pow(light, 1.0f / 2.2f) - 1.0f, 0.0f);
++    };
++    g_shares = {0.0f, share(settings.hdrHudStars), share(settings.hdrHudAccents)};
++    g_light = HudLight::None;
++}
++
++float CurrentShare() { return g_shares[static_cast<std::size_t>(g_light)]; }
++
++} // namespace hud_lights
++} // namespace novafix::d3d9::hdr
+diff --git a/src/d3d9/hdr/hud_lights.h b/src/d3d9/hdr/hud_lights.h
+new file mode 100644
+index 0000000..ba6db6f
+--- /dev/null
++++ b/src/d3d9/hdr/hud_lights.h
+@@ -0,0 +1,54 @@
++#pragma once
++
++#include "settings/graphics_settings.h"
++
++#include <windows.h>
++#include <d3d9.h>
++
++#include <vector>
++
++// HUD parts that shine: brighter than the HUD's white, up to the display's peak.
++//
++// The HUD layer has 8 bits and ends at white, so the light above it goes to a
++// second target beside it. Every HUD draw then runs a variant of its shader
++// that also writes its colour there, times the share of light this part has
++// above white, which is none for most of them. Both targets blend alike, so
++// what covers a shining part covers its extra light just as much, and edges
++// stay as they are. output.hlsl adds the two up.
++//
++// The second target only exists in frames where something shines. Which parts
++// do is the game side's business (ff13/ui/hud_light_parts.cpp).
++namespace novafix::d3d9::hdr {
++
++enum class HudLight { None, Star, Accent };
++
++// Whether drawing with this light would change anything now: HDR runs, its
++// strength is above 1, and the display can go above the HUD's white.
++bool Shines(HudLight light);
++// For the HUD draws from here on. Batched quads have to be flushed first.
++void SetHudLight(HudLight light);
++
++namespace hud_lights {
++
++// The register the variants read their share of extra light from. XIII uses none
++// from c213 on, our other changes define theirs from c223 down.
++constexpr UINT kShareConstant = 215u;
++
++// Empty for a shader that can't have a variant.
++std::vector<DWORD> VariantBytecode(IDirect3DPixelShader9* shader);
++// Null without one: not asked for yet, or (`known`) impossible.
++IDirect3DPixelShader9* Variant(IDirect3DPixelShader9* shader, bool& known);
++void AddVariant(IDirect3DPixelShader9* shader, IDirect3DPixelShader9* variant);
++
++// A new shader may have the address of one that is gone.
++void OnShaderCreated(IDirect3DPixelShader9* shader);
++ULONG OwnedReferences();
++void ReleaseVariants();
++void ForgetVariants(); // the device took them along
++
++// `settings` with the whites already kept within the peak.
++void BeginFrame(const settings::GraphicsSettings& settings, bool hdrRunning);
++float CurrentShare();
++
++} // namespace hud_lights
++} // namespace novafix::d3d9::hdr
+diff --git a/src/d3d9/hdr/output.hlsl b/src/d3d9/hdr/output.hlsl
+index f5565ee..d4b81d8 100644
+--- a/src/d3d9/hdr/output.hlsl
++++ b/src/d3d9/hdr/output.hlsl
+@@ -1,8 +1,9 @@
+ // Final pass: puts the HUD layer over the HDR picture and encodes for display.
+ sampler2D uiMap : register(s0);      // the game's own 8-bit result, alpha = HUD coverage
+ sampler2D pictureMap : register(s1); // HUD-less picture, FP16, white = 1
++sampler2D lightsMap : register(s2);  // the HUD's light above its white (hud_lights.h)
+ float4 levels : register(c0);        // paper white, peak (both nits / 80), HUD gain, has picture
+-float4 mode : register(c1);          // x: 0 = SDR, 1 = scRGB, 2 = layers merged only
++float4 mode : register(c1);          // x: 0 = SDR, 1 = scRGB, 2 = layers merged only; y: has lights
+ 
+ // Untouched up to paper white, then rolled off towards the display's peak.
+ // One factor for all channels keeps the hue.
+@@ -24,7 +25,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
+         // from the picture.
+         const float3 stored = floor(saturate(picture) * 255 + 0.5) / 255;
+         const float through = 1 - ui.a;
+-        const float3 hud = ui.rgb - stored * through;
++        float3 hud = ui.rgb - stored * through;
++        if (mode.y > 0) hud += tex2D(lightsMap, uv).rgb;
+         // The HUD isn't rolled off, so its white is as bright as asked for
+         color = (mode.x > 1.5 ? picture : RollOff(picture)) * through +
+                 (hud > 0 ? levels.z * hud : hud);
+diff --git a/src/d3d9/hdr/shader_code.cpp b/src/d3d9/hdr/shader_code.cpp
+new file mode 100644
+index 0000000..be623c2
+--- /dev/null
++++ b/src/d3d9/hdr/shader_code.cpp
+@@ -0,0 +1,41 @@
++#include "d3d9/hdr/shader_code.h"
++
++#include <algorithm>
++
++namespace novafix::d3d9::hdr::shaders {
++
++std::optional<Code> Read(IDirect3DPixelShader9* shader) {
++    Code code;
++    UINT bytes = 0;
++    if (FAILED(shader->GetFunction(nullptr, &bytes)) || bytes < 8u) return {};
++    code.tokens.resize(bytes / sizeof(DWORD));
++    if (FAILED(shader->GetFunction(code.tokens.data(), &bytes))) return {};
++    const std::vector<DWORD>& tokens = code.tokens;
++    for (std::size_t i = 1u; i < tokens.size();) {
++        if (tokens[i] == kEnd) {
++            code.end = i;
++            return code;
++        }
++        const DWORD opcode = tokens[i] & 0xFFFFu;
++        const std::size_t size = InstructionLength(tokens[i]);
++        if (i + size >= tokens.size()) break;
++        if (opcode != kOpComment) {
++            const std::size_t last = opcode == kOpDef ? 1u : size - 1u;
++            for (std::size_t p = opcode == kOpDcl ? 2u : 1u; p <= last; ++p) {
++                const DWORD token = tokens[i + p];
++                if (!(token & kParameter)) continue;
++                const DWORD index = RegisterIndex(token);
++                if (RegisterType(token) == kTypeTemp) {
++                    code.temps = (std::max)(code.temps, unsigned(index) + 1u);
++                } else if (RegisterType(token) == kTypeConst &&
++                           index < kConstantCount) {
++                    code.constantsUsed[index] = true;
++                }
++            }
++        }
++        i += size;
++    }
++    return {};
++}
++
++} // namespace novafix::d3d9::hdr::shaders
+diff --git a/src/d3d9/hdr/shader_code.h b/src/d3d9/hdr/shader_code.h
+new file mode 100644
+index 0000000..a530e98
+--- /dev/null
++++ b/src/d3d9/hdr/shader_code.h
+@@ -0,0 +1,24 @@
++#pragma once
++
++#include "d3d9/hdr/shader_tokens.h"
++
++#include <d3d9.h>
++
++#include <array>
++#include <cstddef>
++#include <optional>
++#include <vector>
++
++namespace novafix::d3d9::hdr::shaders {
++
++// A shader taken from the device again, to make a variant of it.
++struct Code {
++    std::vector<DWORD> tokens;
++    std::size_t end{};  // where kEnd is
++    unsigned temps{};   // temporaries from this one on are free
++    std::array<bool, kConstantCount> constantsUsed{};
++};
++
++std::optional<Code> Read(IDirect3DPixelShader9* shader);
++
++} // namespace novafix::d3d9::hdr::shaders
+diff --git a/src/game/titles/ff13/ui/hud_clip.cpp b/src/game/titles/ff13/ui/hud_clip.cpp
+index f15d717..4b99104 100644
+--- a/src/game/titles/ff13/ui/hud_clip.cpp
++++ b/src/game/titles/ff13/ui/hud_clip.cpp
+@@ -4,6 +4,7 @@
+ #include "display/scissor_transform.h"
+ #include "game/core/image_view.h"
+ #include "game/titles/ff13/ui/ff13_gui.h"
++#include "game/titles/ff13/ui/hud_light_parts.h"
+ #include "game/titles/ff13/ui/scissor_fix.h"
+ #include "patch/detour32.h"
+ #include "patch/transaction.h"
+@@ -75,6 +76,13 @@ struct ActiveClip {
+ thread_local ActiveClip g_clip{};
+ thread_local bool g_clipTopNodes{};
+ 
++// The part to look for in the window being drawn, if one shines
++struct Shining {
++    const hud_light_parts::Part* part{};
++    const void* product{};
++};
++thread_local Shining g_shining{};
++
+ bool SameRect(const display::ScissorRect& a, const display::ScissorRect& b) {
+     return a.left == b.left && a.top == b.top &&
+         a.right == b.right && a.bottom == b.bottom;
+@@ -237,13 +245,15 @@ void* __fastcall ProductDrawHook(void* product, void*, int pass) {
+     const auto draw = reinterpret_cast<ProductDrawFn>(
+         gui->vtable[kProductDrawVtableSlot]);
+     g_clipTopNodes = nodesOnly;
++    g_shining = {hud_light_parts::InWindow(product, g_imageBase), product};
+     void* const result = draw(product, pass);
++    g_shining = {};
+     g_clipTopNodes = false;
+     return result;
+ }
+ 
+ template <NodeDrawFn* Original>
+-void __fastcall NodeDrawHook(void* nodePtr, void*, int pass) {
++void DrawNode(void* nodePtr, int pass) {
+     const auto* const node = static_cast<const GuiNode*>(nodePtr);
+     if (g_clipTopNodes) {
+         g_clipTopNodes = false;
+@@ -269,6 +279,26 @@ void __fastcall NodeDrawHook(void* nodePtr, void*, int pass) {
+     ApplyClip();
+ }
+ 
++template <NodeDrawFn* Original>
++void __fastcall NodeDrawHook(void* nodePtr, void*, int pass) {
++    const Shining shining = g_shining;
++    if (!shining.part ||
++        !hud_light_parts::Is(*shining.part, shining.product,
++                             static_cast<const GuiNode*>(nodePtr), pass,
++                             g_imageBase)) {
++        DrawNode<Original>(nodePtr, pass);
++        return;
++    }
++    // With everything in it
++    g_shining = {};
++    FlushQuads();
++    d3d9::hdr::SetHudLight(hud_light_parts::Light(*shining.part));
++    DrawNode<Original>(nodePtr, pass);
++    FlushQuads();
++    d3d9::hdr::SetHudLight(d3d9::hdr::HudLight::None);
++    g_shining = shining;
++}
++
+ // List widgets switch the scissor off when they are done with it.
+ void __cdecl ScissorEnableHook(int enable) {
+     g_scissorEnable(enable);
+diff --git a/src/game/titles/ff13/ui/hud_light_parts.cpp b/src/game/titles/ff13/ui/hud_light_parts.cpp
+new file mode 100644
+index 0000000..6eeb0c2
+--- /dev/null
++++ b/src/game/titles/ff13/ui/hud_light_parts.cpp
+@@ -0,0 +1,83 @@
++#include "game/titles/ff13/ui/hud_light_parts.h"
++
++#include "game/titles/ff13/ui/ff13_gui.h"
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <string_view>
++
++namespace novafix::game::ff13_ui::hud_light_parts {
++
++using d3d9::hdr::HudLight;
++
++struct Part {
++    std::uint32_t windowVtableRva;
++    HudLight light;
++    bool (*is)(const void* product, const GuiNode* node, std::uintptr_t imageBase);
++};
++
++namespace {
++
++constexpr std::uint32_t kNodeFlagHidden = 0x02u;
++constexpr std::size_t kNodePassOffset = 0xC4u;
++constexpr std::size_t kNodeAlphaOffset = 0x64u;
++
++template <typename T>
++T Read(const void* object, std::size_t offset) {
++    T value{};
++    std::memcpy(&value, static_cast<const std::byte*>(object) + offset, sizeof(T));
++    return value;
++}
++
++// Battle results: the window keeps its five stars, each with the flash it
++// arrives with, apart from the dots that stand in for those not earned.
++bool IsEarnedStar(const void* product, const GuiNode* node, std::uintptr_t) {
++    constexpr std::size_t kStars = 0xCCu;
++    const auto stars = Read<std::array<const GuiNode*, 5>>(product, kStars);
++    return std::find(stars.begin(), stars.end(), node) != stars.end();
++}
++
++// HP and ATB: the glow that runs along the ATB gauge, a group of sprites seen
++// through a moving mask of that name.
++bool IsAtbGlow(const void*, const GuiNode* node, std::uintptr_t imageBase) {
++    constexpr std::uint32_t kMaskedGroupVtableRva = Rva(0x119F9E0u);
++    constexpr std::size_t kMaskOffset = 0xF4u;
++    constexpr std::size_t kTextureNameOffset = 0x20u;
++    constexpr std::string_view kName("atb_uv\0", 7u);
++    if (VtableRva(node, imageBase) != kMaskedGroupVtableRva) return false;
++    const auto* const mask = Read<const std::byte*>(node, kMaskOffset);
++    return mask && std::memcmp(mask + kTextureNameOffset, kName.data(),
++                               kName.size()) == 0;
++}
++
++constexpr std::array kParts{
++    Part{Rva(0x1144C40u), HudLight::Star, &IsEarnedStar},
++    Part{Rva(0x1143400u), HudLight::Accent, &IsAtbGlow}};
++
++} // namespace
++
++const Part* InWindow(const void* product, std::uintptr_t imageBase) {
++    const std::uintptr_t window = VtableRva(product, imageBase);
++    for (const Part& part : kParts) {
++        if (part.windowVtableRva == window) {
++            return d3d9::hdr::Shines(part.light) ? &part : nullptr;
++        }
++    }
++    return nullptr;
++}
++
++bool Is(const Part& part, const void* product, const GuiNode* node, int pass,
++        std::uintptr_t imageBase) {
++    // The game's own tests, so that nothing happens for what it doesn't draw
++    return Read<std::int16_t>(node, kNodePassOffset) == pass &&
++           (node->dirtyFlags & kNodeFlagHidden) == 0u &&
++           Read<float>(node, kNodeAlphaOffset) != 0.0f &&
++           part.is(product, node, imageBase);
++}
++
++HudLight Light(const Part& part) { return part.light; }
++
++} // namespace novafix::game::ff13_ui::hud_light_parts
+diff --git a/src/game/titles/ff13/ui/hud_light_parts.h b/src/game/titles/ff13/ui/hud_light_parts.h
+new file mode 100644
+index 0000000..b22deeb
+--- /dev/null
++++ b/src/game/titles/ff13/ui/hud_light_parts.h
+@@ -0,0 +1,24 @@
++#pragma once
++
++#include "d3d9/hdr/hud_lights.h"
++
++#include <cstdint>
++
++namespace novafix::game::ff13_ui {
++struct GuiNode;
++}
++
++// Which parts of XIII's HUD shine (d3d9/hdr/hud_lights.h). They are told by the
++// window that makes them and what they are in it, never by place or colour.
++namespace novafix::game::ff13_ui::hud_light_parts {
++
++struct Part;
++
++// The part this window has that would shine now, or null.
++const Part* InWindow(const void* product, std::uintptr_t imageBase);
++// Whether `node`, drawn in this pass, is that part and can be seen.
++bool Is(const Part& part, const void* product, const GuiNode* node, int pass,
++        std::uintptr_t imageBase);
++d3d9::hdr::HudLight Light(const Part& part);
++
++} // namespace novafix::game::ff13_ui::hud_light_parts
+diff --git a/src/overlay/overlay.cpp b/src/overlay/overlay.cpp
+index 4c75b4a..51ca2ef 100644
+--- a/src/overlay/overlay.cpp
++++ b/src/overlay/overlay.cpp
+@@ -3,6 +3,7 @@
+ #include "overlay/msdf_dx9_shader.h"
+ #include "overlay/msdf_font_loader.h"
+ 
++#include "d3d9/hdr/hdr_pipeline.h"
+ #include "diagnostics/log.h"
+ #include "display/aspect_ratio.h"
+ #include "game/titles/ff13/ui/scissor_fix.h"
+@@ -420,6 +421,10 @@ void DrawOverlay(bool drawPanel, bool drawCounter,
+     ImGui::Render();
+     const game::scissor_fix::ScopedBypass preserveNativeOverlayClipRects;
+     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
++    if (d3d9::hdr::BeginLightsOverlay(g_device)) {
++        ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
++        d3d9::hdr::EndLightsOverlay();
++    }
+ }
+ 
+ } // namespace
+diff --git a/src/overlay/panels/graphics_panel.cpp b/src/overlay/panels/graphics_panel.cpp
+index f7fdcf9..fe95fd3 100644
+--- a/src/overlay/panels/graphics_panel.cpp
++++ b/src/overlay/panels/graphics_panel.cpp
+@@ -317,6 +317,14 @@ void DrawHdrSettings() {
+             "Extra: sky and sun",
+             "Makes bright sky and clouds glow, most of all around the sun. An artistic addition, not detail recovered from the game. 0 is off, 1.2 is a good start",
+             "##HdrSkyAndSun", g_settings.hdrSkyAndSun, 0.0f, 3.0f, 0.1f, "%.1f");
++        DrawHdrSlider(
++            "HUD: earned stars",
++            "How much brighter than the rest of the HUD the stars on the battle results are, up to the display's peak. 1 is like the rest",
++            "##HdrHudStars", g_settings.hdrHudStars, 1.0f, 4.0f, 0.1f, "%.1f");
++        DrawHdrSlider(
++            "HUD: ATB glow",
++            "How much brighter than the rest of the HUD the glow on the ATB gauge is, up to the display's peak. 1 is like the rest",
++            "##HdrHudAccents", g_settings.hdrHudAccents, 1.0f, 4.0f, 0.1f, "%.1f");
+         ImGui::EndDisabled();
+         widgets::EndSettingsTable();
+     }
+diff --git a/src/overlay/panels/pulse_panel.cpp b/src/overlay/panels/pulse_panel.cpp
+index 1bebfec..1072a16 100644
+--- a/src/overlay/panels/pulse_panel.cpp
++++ b/src/overlay/panels/pulse_panel.cpp
+@@ -40,6 +40,12 @@ constexpr Level kLevels[]{
+     {"HDR.CrystalSparkle", "Extra sparkle on crystal and ice",
+      "Not in the original game. 0 is off, 2 is a good start",
+      &pulse::Settings::hdrCrystalSparkle, 0.0f, 3.0f, 0.1f, "%.1f"},
++    {"HDR.HudStars", "Stars on the battle results",
++     "Times the HUD's brightness, up to the display's peak. 1 is like the rest",
++     &pulse::Settings::hdrHudStars, 1.0f, 4.0f, 0.1f, "%.1f"},
++    {"HDR.HudAccents", "Glow on the ATB gauge",
++     "Times the HUD's brightness, up to the display's peak. 1 is like the rest",
++     &pulse::Settings::hdrHudAccents, 1.0f, 4.0f, 0.1f, "%.1f"},
+ };
+ 
+ // Moved but not saved yet
+diff --git a/src/pulse/settings.cpp b/src/pulse/settings.cpp
+index b4629ee..a580816 100644
+--- a/src/pulse/settings.cpp
++++ b/src/pulse/settings.cpp
+@@ -143,6 +143,8 @@ const Key kKeys[]{
+     PULSE_KEY("HDR.SkyAndSun", kLive, Read(s.hdrSkyAndSun, t, 0.0f, 3.0f)),
+     PULSE_KEY("HDR.CrystalSparkle", kLive,
+               Read(s.hdrCrystalSparkle, t, 0.0f, 3.0f)),
++    PULSE_KEY("HDR.HudStars", kLive, Read(s.hdrHudStars, t, 1.0f, 4.0f)),
++    PULSE_KEY("HDR.HudAccents", kLive, Read(s.hdrHudAccents, t, 1.0f, 4.0f)),
+ 
+     PULSE_KEY("Screen.WindowMode", kNextStart,
+               Read(s.windowMode, t, {"Fullscreen", "Borderless", "Windowed"})),
+diff --git a/src/pulse/settings.h b/src/pulse/settings.h
+index 9dc5a8e..6167f81 100644
+--- a/src/pulse/settings.h
++++ b/src/pulse/settings.h
+@@ -44,6 +44,8 @@ struct Settings {
+     // Added highlights, 0 = off
+     float hdrSkyAndSun{0.0f};
+     float hdrCrystalSparkle{0.0f};
++    float hdrHudStars{2.5f};
++    float hdrHudAccents{1.0f};
+ 
+     WindowMode windowMode{WindowMode::Fullscreen};
+     Size windowSize{1920, 1080};
+diff --git a/src/settings/default_config.cpp b/src/settings/default_config.cpp
+index 4903d71..90fedcd 100644
+--- a/src/settings/default_config.cpp
++++ b/src/settings/default_config.cpp
+@@ -128,6 +128,8 @@ void AppendGraphics(std::string& output, game::Title title) {
+         AppendLine(output, "; glints on crystal and ice (2 is a good start), glow of bright sky and the sun (1.2 is a good start)");
+         AppendValue(output, "HdrCrystalSparkle", value.hdrCrystalSparkle);
+         AppendValue(output, "HdrSkyAndSun", value.hdrSkyAndSun);
++        AppendValue(output, "HdrHudStars", value.hdrHudStars);
++        AppendValue(output, "HdrHudAccents", value.hdrHudAccents);
+     }
+     AppendBoolean(output, "RoundMinimap", value.roundMinimap);
+     AppendValue(output, "MinimapScale", value.minimapScale);
+diff --git a/src/settings/graphics_settings.cpp b/src/settings/graphics_settings.cpp
+index a93a44b..84f75e4 100644
+--- a/src/settings/graphics_settings.cpp
++++ b/src/settings/graphics_settings.cpp
+@@ -50,6 +50,8 @@ void ApplyLiveFields(GraphicsSettings& target,
+     target.hdrPeak = source.hdrPeak;
+     target.hdrCrystalSparkle = source.hdrCrystalSparkle;
+     target.hdrSkyAndSun = source.hdrSkyAndSun;
++    target.hdrHudStars = source.hdrHudStars;
++    target.hdrHudAccents = source.hdrHudAccents;
+ }
+ 
+ void BuildPaths() {
+@@ -149,6 +151,8 @@ void Normalize(GraphicsSettings& value) {
+     keepWithin(value.hdrPeak, 1000.0f, 400.0f, 10000.0f);
+     keepWithin(value.hdrCrystalSparkle, 0.0f, 0.0f, 3.0f);
+     keepWithin(value.hdrSkyAndSun, 0.0f, 0.0f, 3.0f);
++    keepWithin(value.hdrHudStars, 2.5f, 1.0f, 4.0f);
++    keepWithin(value.hdrHudAccents, 1.0f, 1.0f, 4.0f);
+ }
+ 
+ GraphicsSettings LoadSettings() {
+@@ -231,6 +235,10 @@ GraphicsSettings LoadSettings() {
+             loaded.hdrCrystalSparkle);
+         loaded.hdrSkyAndSun = ini::ReadFloat(
+             g_configPath, L"Graphics", L"HdrSkyAndSun", loaded.hdrSkyAndSun);
++        loaded.hdrHudStars = ini::ReadFloat(
++            g_configPath, L"Graphics", L"HdrHudStars", loaded.hdrHudStars);
++        loaded.hdrHudAccents = ini::ReadFloat(
++            g_configPath, L"Graphics", L"HdrHudAccents", loaded.hdrHudAccents);
+     }
+     Normalize(loaded);
+     g_correctScreenSpaceAlignment.store(
+@@ -309,6 +317,8 @@ bool SaveConfig(const GraphicsSettings& value) {
+         AddSetting(entries, L"HdrPeak", value.hdrPeak);
+         AddSetting(entries, L"HdrCrystalSparkle", value.hdrCrystalSparkle);
+         AddSetting(entries, L"HdrSkyAndSun", value.hdrSkyAndSun);
++        AddSetting(entries, L"HdrHudStars", value.hdrHudStars);
++        AddSetting(entries, L"HdrHudAccents", value.hdrHudAccents);
+     }
+     AddSetting(entries, L"CenterHud", value.centerHud);
+     AddSetting(entries, L"RoundMinimap", value.roundMinimap);
+diff --git a/src/settings/graphics_settings.h b/src/settings/graphics_settings.h
+index b93d56b..e301ff0 100644
+--- a/src/settings/graphics_settings.h
++++ b/src/settings/graphics_settings.h
+@@ -46,6 +46,9 @@ struct GraphicsSettings {
+     // Highlight boost, 0 to 3: added by NovaFix, not in the game
+     float hdrCrystalSparkle{0.0f};
+     float hdrSkyAndSun{0.0f};
++    // Parts of the HUD that shine: times its white, 1 = like the rest
++    float hdrHudStars{2.5f};
++    float hdrHudAccents{1.0f};
+ };
+ 
+ void SetGraphicsTitle(game::Title title);
+diff --git a/src/settings/pulse_source.cpp b/src/settings/pulse_source.cpp
+index a3b4c36..8536c4d 100644
+--- a/src/settings/pulse_source.cpp
++++ b/src/settings/pulse_source.cpp
+@@ -50,6 +50,8 @@ void Copy(GraphicsSettings& to, const pulse::Settings& from) {
+     to.hdrPeak = from.hdrPeak;
+     to.hdrSkyAndSun = from.hdrSkyAndSun;
+     to.hdrCrystalSparkle = from.hdrCrystalSparkle;
++    to.hdrHudStars = from.hdrHudStars;
++    to.hdrHudAccents = from.hdrHudAccents;
+ }
+ 
+ void Copy(PerformanceSettings& to, const pulse::Settings& from) {
+diff --git a/tests/pulse/settings_test.cpp b/tests/pulse/settings_test.cpp
+index 3f03073..1717d7a 100644
+--- a/tests/pulse/settings_test.cpp
++++ b/tests/pulse/settings_test.cpp
+@@ -101,6 +101,7 @@ DWORD WINAPI Listen(void*) {
+ constexpr char kFile[] =
+     "\xEF\xBB\xBF; a comment\r\n"
+     "[HDR]\r\nEnabled=on\r\nPictureWhite = 250\r\nHudWhite=9999\r\nPeak=1500\r\n"
++    "HudStars=1\r\nHudAccents=0.5\r\n"
+     "[Screen]\r\nWindowMode=Windowed\r\nWindowSize=2560x1440\r\nMonitor=2\r\n"
+     "RenderSize=automatic\r\nFrameRateLimit=Off\r\nVSync=Nonsense\r\n"
+     "[Quality]\nAntiAliasing=8\nShadowDetail=1000\nTextureFiltering=0\n"
+@@ -116,6 +117,8 @@ void ReadsTheFile() {
+     CHECK(s.hdrPicture == 250.0f);
+     CHECK(s.hdrHud == 400.0f);  // out of range: the default stays
+     CHECK(s.hdrPeak == 1500.0f);
++    CHECK(s.hdrHudStars == 1.0f);
++    CHECK(s.hdrHudAccents == 1.0f); // below 1: the default stays
+     CHECK(s.windowMode == pulse::WindowMode::Windowed);
+     CHECK(s.windowSize.width == 2560u && s.windowSize.height == 1440u);
+     CHECK(s.monitor == 2u);

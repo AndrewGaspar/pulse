@@ -9,7 +9,8 @@ game files, and nothing here changes the game's executable on disk or its Steam 
 | Goal | State |
 |---|---|
 | HUD kept inside the centred 16:9 area on ultrawide | working in the field, in battle and in menus |
-| True HDR | working ([below](#hdr)); brightness defaults still being tuned |
+| True HDR | working ([below](#hdr)), with optional brighter sky, sun and crystal highlights |
+| Settings in [Quiver](https://github.com/AndrewGaspar/quiver), no launcher window | working ([below](#quiver-mod)); changing them while a Steam game runs is new and not confirmed in play yet |
 | DLAA | works in a stand-alone test ([`experiments/dlss-helper`](experiments/dlss-helper)); the game now supplies the inputs it needs (jitter, depth, motion vectors: [`dxvk`](dxvk)), not joined up yet |
 | Frame generation | works in the same test, not in the game yet |
 | Stereo 3D | first proof, in development |
@@ -17,10 +18,10 @@ game files, and nothing here changes the game's executable on disk or its Steam 
 
 ## Centred HUD
 
-`novafix/` holds patches for [FF13NovaFix](https://github.com/Kartin8/FF13NovaFix), the
+`novafix/` holds a series of patches for [FF13NovaFix](https://github.com/Kartin8/FF13NovaFix), the
 GPL-3.0 fix pack that provides ultrawide rendering and high frame rates. NovaFix spreads
-parts of the HUD to the edges of a wide screen. The first patch adds a `CenterHud` setting
-(off by default) that:
+parts of the HUD to the edges of a wide screen. The first patch adds a setting
+(`Centred` in `pulse.ini`, `CenterHud` in `NovaFix.ini`) that:
 
 - keeps the minimap, area name, Paradigm Shift and Eidolon banners and the Gestalt gauge
   where they are on a 16:9 screen;
@@ -48,20 +49,37 @@ PROTON_ENABLE_WAYLAND=1 PROTON_USE_WOW64=1 WINEDLLOVERRIDES="d3d9=n,b" %command%
 ```
 
 `PROTON_USE_WOW64=1` is for the Wayland driver: without it, the game sees no video memory and
-won't start. In `NovaFix.ini`, levels are in nits:
+won't start. If the display isn't in HDR mode, the game runs as if HDR was off. Turning the
+desktop's HDR off during play isn't noticed until a restart.
 
-```ini
-[Graphics]
-Hdr=On
-HdrPaperWhite=300
-HdrHudBrightness=400
-HdrPeak=1000
+The settings are in `pulse.ini` beside `d3d9.dll` ([`quiver/pulse.ini`](quiver/pulse.ini) lists
+them all). Those marked "live" change within a second of saving the file. The HDR ones:
+
+- **Levels** in nits: white in the picture, white in the HUD, and the most your display can show
+  in a small area.
+- **Mid-tones:** lifts what lies between black and white, for a brighter picture with the same
+  highlights.
+- **Sky and sun, crystal sparkle:** highlights the game never had. Off by default.
+- **HUD lights:** the stars on the results screen, the ATB, chain and TP gauges and the selected
+  command shine a little above the HUD's white.
+- **Compare:** a split screen or the whole picture as SDR, switched instantly. `F11`, or X in the
+  in-game menu (`F10`, or press both sticks).
+
+In the lab, at 5120x1440 on an RTX 5090, basic HDR didn't lower the frame rate in battle; it used
+about 560 MB more video memory. The later extras haven't been timed yet.
+
+## Quiver mod
+
+`quiver/` makes a mod package for Quiver, with all settings on the mod's options page. It also
+skips the launcher's window, using the launcher's own "Do not show this window again":
+
+```sh
+novafix/build.sh && quiver/package.sh
+quiver mods steam:292120 install quiver/.work/package
 ```
 
-Set `HdrPeak` to what your display can show in a small area. The three levels can also be changed
-while playing (`F10`, Graphics). In the lab, at 5120x1440 on an RTX 5090, HDR didn't lower the
-frame rate in battle; it used about 560 MB more video memory. If the display isn't in HDR mode, the
-game runs as if it was off. Turning the desktop's HDR off during play isn't noticed until a restart.
+With a Quiver that can't change a running Steam game's settings yet, package with
+`LIVE=no quiver/package.sh`.
 
 ### Build
 
@@ -72,12 +90,8 @@ novafix/build.sh
 ```
 
 Put the resulting `d3d9.dll` next to `ffxiiiimg.exe` (in `white_data/prog/win/bin`), and
-launch with `WINEDLLOVERRIDES="d3d9=n,b" %command%`. Then, for the centred HUD, set this in `NovaFix.ini`:
-
-```ini
-[Graphics]
-CenterHud=On
-```
+launch with `WINEDLLOVERRIDES="d3d9=n,b" %command%`. Without Quiver, copy
+[`quiver/pulse.ini`](quiver/pulse.ini) there too and edit it. The centred HUD is on in it; HDR is off. Without a `pulse.ini`, NovaFix's own `NovaFix.ini` and menu are used.
 
 ## Licence
 

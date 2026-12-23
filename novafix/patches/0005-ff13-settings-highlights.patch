@@ -1,0 +1,58 @@
+diff --git c/src/overlay/panels/pulse_panel.cpp w/src/overlay/panels/pulse_panel.cpp
+index 6953ec0..26d827f 100644
+--- c/src/overlay/panels/pulse_panel.cpp
++++ w/src/overlay/panels/pulse_panel.cpp
+@@ -34,6 +34,12 @@ constexpr Level kLevels[]{
+     {"HDR.Peak", "Brightest highlight",
+      "The most your display can show in a small area",
+      &pulse::Settings::hdrPeak, 400.0f, 4000.0f, 10.0f, "%.0f nits"},
++    {"HDR.SkyAndSun", "Extra glow on sky and sun",
++     "Not in the original game. 0 is off, 1.2 is a good start",
++     &pulse::Settings::hdrSkyAndSun, 0.0f, 3.0f, 0.1f, "%.1f"},
++    {"HDR.CrystalSparkle", "Extra sparkle on crystal and ice",
++     "Not in the original game. 0 is off, 2 is a good start",
++     &pulse::Settings::hdrCrystalSparkle, 0.0f, 3.0f, 0.1f, "%.1f"},
+ };
+ 
+ // Moved but not saved yet
+diff --git c/src/pulse/settings.cpp w/src/pulse/settings.cpp
+index bf214ec..39c3ccc 100644
+--- c/src/pulse/settings.cpp
++++ w/src/pulse/settings.cpp
+@@ -140,6 +140,9 @@ const Key kKeys[]{
+     PULSE_KEY("HDR.PictureWhite", kLive, Read(s.hdrPicture, t, 80.0f, 400.0f)),
+     PULSE_KEY("HDR.HudWhite", kLive, Read(s.hdrHud, t, 80.0f, 400.0f)),
+     PULSE_KEY("HDR.Peak", kLive, Read(s.hdrPeak, t, 400.0f, 10000.0f)),
++    PULSE_KEY("HDR.SkyAndSun", kLive, Read(s.hdrSkyAndSun, t, 0.0f, 3.0f)),
++    PULSE_KEY("HDR.CrystalSparkle", kLive,
++              Read(s.hdrCrystalSparkle, t, 0.0f, 3.0f)),
+ 
+     PULSE_KEY("Screen.WindowMode", kNextStart,
+               Read(s.windowMode, t, {"Fullscreen", "Borderless", "Windowed"})),
+diff --git c/src/pulse/settings.h w/src/pulse/settings.h
+index 93f369a..ec5ec1f 100644
+--- c/src/pulse/settings.h
++++ w/src/pulse/settings.h
+@@ -41,6 +41,9 @@ struct Settings {
+     float hdrPicture{203.0f};
+     float hdrHud{203.0f};
+     float hdrPeak{1000.0f};
++    // Added highlights, 0 = off
++    float hdrSkyAndSun{0.0f};
++    float hdrCrystalSparkle{0.0f};
+ 
+     WindowMode windowMode{WindowMode::Fullscreen};
+     Size windowSize{1920, 1080};
+diff --git c/src/settings/pulse_source.cpp w/src/settings/pulse_source.cpp
+index 8b79cb5..a3b4c36 100644
+--- c/src/settings/pulse_source.cpp
++++ w/src/settings/pulse_source.cpp
+@@ -48,6 +48,8 @@ void Copy(GraphicsSettings& to, const pulse::Settings& from) {
+     to.hdrPaperWhite = from.hdrPicture;
+     to.hdrHudBrightness = from.hdrHud;
+     to.hdrPeak = from.hdrPeak;
++    to.hdrSkyAndSun = from.hdrSkyAndSun;
++    to.hdrCrystalSparkle = from.hdrCrystalSparkle;
+ }
+ 
+ void Copy(PerformanceSettings& to, const pulse::Settings& from) {

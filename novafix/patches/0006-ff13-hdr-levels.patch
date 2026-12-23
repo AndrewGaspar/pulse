@@ -1,0 +1,352 @@
+diff --git a/README.md b/README.md
+index 0e1eada..0ebc09d 100644
+--- a/README.md
++++ b/README.md
+@@ -117,7 +117,7 @@ PROTON_ENABLE_WAYLAND=1 PROTON_USE_WOW64=1 WINEDLLOVERRIDES="d3d9=n,b" %command%
+ 
+ `PROTON_USE_WOW64=1` isn't about HDR. Under the Wayland driver the plain 32-bit mode reports 0 MB of video memory, and the game then stops with "Could not secure sufficient VRAM"
+ 
+-Set `HdrPeak` to what your display can show in a small area. `HdrPaperWhite` and `HdrHudBrightness` set how bright normal white is in the 3D picture and in the HUD. All three can be changed while playing. If the display is in SDR mode or HDR is refused, the game runs as if `Hdr` was off, and the menu says why
++Set `HdrPeak` to what your display can show in a small area. `HdrPaperWhite` and `HdrHudBrightness` (80 to 600 nits) set how bright normal white is in the 3D picture and in the HUD, up to that peak. All three can be changed while playing. If the display is in SDR mode or HDR is refused, the game runs as if `Hdr` was off, and the menu says why
+ 
+ `HdrCrystalSparkle` and `HdrSkyAndSun` (0 to 3, off by default) add highlights the game never had: glints on crystal and ice, and a glow on bright sky and around the sun. They're a matter of taste, not recovered detail. 2 and 1.2 are good starting points. They get weaker by themselves when much of the picture is bright, because OLED displays dim then
+ 
+diff --git a/src/d3d9/hdr/bytecode/output.h b/src/d3d9/hdr/bytecode/output.h
+index cff7ebc..d40daee 100644
+--- a/src/d3d9/hdr/bytecode/output.h
++++ b/src/d3d9/hdr/bytecode/output.h
+@@ -12,11 +12,15 @@ inline constexpr DWORD kOutput[] = {
+     0x00000000, 0x05000051, 0xa00f0005, 0x437f0000, 0x437f0000, 0x437f0000,
+     0x00000000, 0x05000051, 0xa00f0006, 0x3f000000, 0x3f000000, 0x3f000000,
+     0x00000000, 0x05000051, 0xa00f0007, 0x3b808081, 0x3b808081, 0x3b808081,
+-    0x00000000, 0x05000051, 0xa00f0008, 0xbf000000, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f0009, 0x3fc00000, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f000a, 0x400ccccd, 0x400ccccd, 0x400ccccd,
+-    0x00000000, 0x05000051, 0xa00f000b, 0x3a83126f, 0x00000000, 0x00000000,
+-    0x00000000, 0x05000051, 0xa00f000c, 0x3fb8aa3b, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0008, 0x3fc00000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0009, 0x400ccccd, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000a, 0x3a83126f, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000b, 0x3fb8aa3b, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000c, 0x3ee8ba2e, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000d, 0x3f800000, 0x3f800000, 0x3f800000,
++    0x00000000, 0x05000051, 0xa00f000e, 0xbf000000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f000f, 0xbfc00000, 0x00000000, 0x00000000,
++    0x00000000, 0x05000051, 0xa00f0010, 0x400ccccd, 0x400ccccd, 0x400ccccd,
+     0x00000000, 0x0200001f, 0x80000005, 0x90030000, 0x0200001f, 0x90000000,
+     0xa00f0801, 0x0200001f, 0x90000000, 0xa00f0800, 0x03000042, 0x800f0000,
+     0x90040000, 0xa0e40800, 0x03000005, 0x80070001, 0xa0aa0000, 0x80240000,
+@@ -27,50 +31,48 @@ inline constexpr DWORD kOutput[] = {
+     0x80070003, 0x80240003, 0xa0240006, 0x02000013, 0x800f0004, 0x80240003,
+     0x03000002, 0x80070003, 0x80240003, 0x81e40004, 0x03000005, 0x80070003,
+     0x80240003, 0xa0240007, 0x03000002, 0x80080001, 0x81ff0000, 0xa0000003,
+-    0x03000005, 0x80070002, 0x80240002, 0x80ff0001, 0x03000005, 0x80070003,
+-    0x80240003, 0x80ff0001, 0x03000002, 0x80070003, 0x80240000, 0x81240003,
+-    0x03000005, 0x80070003, 0xa0aa0000, 0x80240003, 0x03000002, 0x80070002,
+-    0x80240002, 0x80240003, 0x02000001, 0x80070001, 0x80240002, 0x0000002a,
+-    0x0000002b, 0x03000002, 0x80080001, 0xa0000001, 0xa0000008, 0x04000058,
+-    0x80080001, 0x80ff0001, 0xa0000002, 0xa0000003, 0x02000001, 0x800f0002,
+-    0x80e40003, 0x04000058, 0x80010002, 0x81ff0001, 0x80000002, 0x80000000,
+-    0x02000001, 0x80010003, 0x80000002, 0x02000001, 0x800f0002, 0x80e40003,
+-    0x04000058, 0x80010002, 0x81ff0001, 0x80550002, 0x80550000, 0x02000001,
+-    0x80020003, 0x80000002, 0x02000001, 0x800f0002, 0x80e40003, 0x04000058,
+-    0x80010000, 0x81ff0001, 0x80aa0002, 0x80aa0000, 0x02000001, 0x80040003,
+-    0x80000000, 0x02000001, 0x800f0000, 0x80e40003, 0x04000058, 0x80010000,
+-    0x81ff0001, 0x80ff0000, 0xa0000003, 0x02000001, 0x80080003, 0x80000000,
+-    0x02000001, 0x800f0000, 0x80e40003, 0x02000001, 0x800f0002, 0x80e40003,
+-    0x04000058, 0x800f0000, 0x81ff0001, 0x80e40002, 0x80e40000, 0x02000001,
+-    0x800f0003, 0x80e40000, 0x02000001, 0x80010000, 0x80ff0001, 0x03000002,
+-    0x80020000, 0x81ff0001, 0xa0000003, 0x02050029, 0x80550000, 0x81550000,
+-    0x03000002, 0x80020000, 0xa1000001, 0xa0000009, 0x04000058, 0x80020000,
+-    0x80550000, 0xa0000002, 0xa0000003, 0x02050029, 0x80550000, 0x81550000,
+-    0x02000001, 0x800e0000, 0x80900001, 0x0300000b, 0x800e0000, 0x80e40000,
+-    0xa0900004, 0x02000001, 0x80070002, 0x80790000, 0x02000001, 0x80080002,
+-    0xa0000003, 0x02000001, 0x800f0003, 0x80e40002, 0x02000001, 0x80010000,
+-    0xa0000003, 0x0000002a, 0x0000002b, 0x03000002, 0x80010000, 0x81000000,
+-    0xa0000003, 0x02050029, 0x80000000, 0x81000000, 0x02000001, 0x80070000,
+-    0x80240001, 0x0300000b, 0x80070000, 0x80240000, 0xa0240004, 0x0200000f,
+-    0x80010001, 0x80000000, 0x0200000f, 0x80020001, 0x80550000, 0x0200000f,
+-    0x80040001, 0x80aa0000, 0x03000005, 0x80070000, 0x80240001, 0xa024000a,
+-    0x0200000e, 0x80010001, 0x80000000, 0x0200000e, 0x80020001, 0x80550000,
+-    0x0200000e, 0x80040001, 0x80aa0000, 0x03000005, 0x80070000, 0x80240001,
+-    0xa0000000, 0x0300000b, 0x80080000, 0x80550000, 0x80aa0000, 0x0300000b,
+-    0x80080000, 0x80000000, 0x80ff0000, 0x03000002, 0x80010001, 0xa0550000,
+-    0xa1000000, 0x0300000b, 0x80010001, 0x80000001, 0xa000000b, 0x03000002,
+-    0x80020001, 0x80ff0000, 0xa1000000, 0x02000006, 0x80040001, 0x80000001,
+-    0x03000005, 0x80020001, 0x81550001, 0x80aa0001, 0x03000005, 0x80020001,
+-    0x80550001, 0xa000000c, 0x0200000e, 0x80020001, 0x80550001, 0x02000001,
+-    0x80020001, 0x81550001, 0x03000002, 0x80020001, 0x80550001, 0xa0000003,
+-    0x03000005, 0x80010001, 0x80000001, 0x80550001, 0x03000002, 0x80010001,
+-    0xa0000000, 0x80000001, 0x03000002, 0x80020001, 0xa0000000, 0x81ff0000,
+-    0x04000058, 0x80020001, 0x80550001, 0xa0000002, 0xa0000003, 0x02000006,
+-    0x80080000, 0x80ff0000, 0x03000005, 0x80080000, 0x80000001, 0x80ff0000,
+-    0x04000058, 0x80080000, 0x81550001, 0xa0000003, 0x80ff0000, 0x03000005,
+-    0x80070000, 0x80240000, 0x80ff0000, 0x02000001, 0x80080000, 0xa0000003,
+-    0x02000001, 0x800f0003, 0x80e40000, 0x0000002a, 0x0000002b, 0x0000002a,
+-    0x0000002b, 0x02000001, 0x800f0800, 0x80e40003, 0x0000ffff,
++    0x03000005, 0x80070003, 0x80240003, 0x80ff0001, 0x03000002, 0x80070003,
++    0x80240000, 0x81240003, 0x03000002, 0x80080002, 0xa1000001, 0xa0000008,
++    0x04000058, 0x80080002, 0x80ff0002, 0xa0000002, 0xa0000003, 0x0300000b,
++    0x80080003, 0x80550002, 0x80aa0002, 0x0300000b, 0x80080003, 0x80000002,
++    0x80ff0003, 0x0300000b, 0x80080003, 0x80ff0003, 0xa0000003, 0x0200000f,
++    0x80080003, 0x80ff0003, 0x03000005, 0x80080003, 0x80ff0003, 0xa0000009,
++    0x0200000e, 0x80080003, 0x80ff0003, 0x03000005, 0x80080003, 0x80ff0003,
++    0xa0000000, 0x03000002, 0x80010004, 0xa0550000, 0xa1000000, 0x0300000b,
++    0x80010004, 0x80000004, 0xa000000a, 0x03000002, 0x80020004, 0x80ff0003,
++    0xa1000000, 0x02000006, 0x80040004, 0x80000004, 0x03000005, 0x80020004,
++    0x81550004, 0x80aa0004, 0x03000005, 0x80020004, 0x80550004, 0xa000000b,
++    0x0200000e, 0x80020004, 0x80550004, 0x02000001, 0x80020004, 0x81550004,
++    0x03000002, 0x80020004, 0x80550004, 0xa0000003, 0x03000005, 0x80010004,
++    0x80000004, 0x80550004, 0x03000002, 0x80010004, 0xa0000000, 0x80000004,
++    0x02000006, 0x80080003, 0x80ff0003, 0x03000005, 0x80080003, 0x80000004,
++    0x80ff0003, 0x0200000f, 0x80080003, 0x80ff0003, 0x03000005, 0x80080003,
++    0x80ff0003, 0xa000000c, 0x0200000e, 0x80080003, 0x80ff0003, 0x02000001,
++    0x80070004, 0x80ff0003, 0x03000005, 0x80070004, 0x80240002, 0x80240004,
++    0x04000058, 0x80070002, 0x81ff0002, 0x80240004, 0x80240002, 0x03000005,
++    0x80070002, 0x80240002, 0x80ff0001, 0x04000058, 0x80070004, 0x81240003,
++    0xa0240004, 0xa024000d, 0x03000005, 0x80070005, 0xa0aa0000, 0x80240003,
++    0x04000058, 0x80070003, 0x81240004, 0x80240003, 0x80240005, 0x03000002,
++    0x80070002, 0x80240002, 0x80240003, 0x02000001, 0x80070001, 0x80240002,
++    0x0000002a, 0x0000002b, 0x02000001, 0x80070002, 0x80240001, 0x0300000b,
++    0x80070002, 0x80240002, 0xa0240004, 0x02000001, 0x80070001, 0x80240002,
++    0x03000002, 0x80080001, 0xa0000001, 0xa000000e, 0x04000058, 0x80080001,
++    0x80ff0001, 0xa0000002, 0xa0000003, 0x02050029, 0x80ff0001, 0x81ff0001,
++    0x02000001, 0x80070001, 0x80240000, 0x0000002a, 0x03000002, 0x80010000,
++    0xa0000001, 0xa000000f, 0x04000058, 0x80010000, 0x80000000, 0xa0000002,
++    0xa0000003, 0x02050029, 0x80000000, 0x81000000, 0x0200000f, 0x80010000,
++    0x80000002, 0x0200000f, 0x80020000, 0x80550002, 0x0200000f, 0x80040000,
++    0x80aa0002, 0x03000005, 0x80070000, 0x80240000, 0xa0240010, 0x0200000e,
++    0x80010002, 0x80000000, 0x0200000e, 0x80020002, 0x80550000, 0x0200000e,
++    0x80040002, 0x80aa0000, 0x03000005, 0x80070000, 0x80240002, 0xa0000000,
++    0x0300000b, 0x80080000, 0x80550000, 0x80aa0000, 0x0300000b, 0x80080000,
++    0x80000000, 0x80ff0000, 0x0300000b, 0x80080000, 0x80ff0000, 0xa000000a,
++    0x02000006, 0x80080000, 0x80ff0000, 0x03000005, 0x80080000, 0xa0550000,
++    0x80ff0000, 0x0300000a, 0x80080000, 0x80ff0000, 0xa0000003, 0x03000005,
++    0x80070000, 0x80240000, 0x80ff0000, 0x02000001, 0x80070001, 0x80240000,
++    0x0000002a, 0x0000002b, 0x0000002b, 0x02000001, 0x80070000, 0x80240001,
++    0x02000001, 0x80080000, 0xa0000003, 0x02000001, 0x800f0800, 0x80e40000,
++    0x0000ffff,
+ };
+ 
+ } // namespace novafix::d3d9::hdr::bytecode
+diff --git a/src/d3d9/hdr/hdr_pipeline.cpp b/src/d3d9/hdr/hdr_pipeline.cpp
+index efce920..ae13eb0 100644
+--- a/src/d3d9/hdr/hdr_pipeline.cpp
++++ b/src/d3d9/hdr/hdr_pipeline.cpp
+@@ -423,6 +423,15 @@ bool DrawQuad(IDirect3DDevice9* device, IDirect3DSurface9* target,
+     return SUCCEEDED(result);
+ }
+ 
++// White can't be brighter than the peak.
++settings::GraphicsSettings Levels() {
++    settings::GraphicsSettings settings = settings::Active();
++    settings.hdrPaperWhite = (std::min)(settings.hdrPaperWhite, settings.hdrPeak);
++    settings.hdrHudBrightness =
++        (std::min)(settings.hdrHudBrightness, settings.hdrPeak);
++    return settings;
++}
++
+ // HUD brightness is a factor on light; the layers mix in gamma space.
+ float HudGain(const settings::GraphicsSettings& settings) {
+     return std::pow(settings.hdrHudBrightness / settings.hdrPaperWhite,
+@@ -475,7 +484,7 @@ bool MergeLayers(IDirect3DDevice9* device, IDirect3DSurface9* hud,
+         IDirect3DSurface9* surface{};
+         merged->GetSurfaceLevel(0, &surface);
+         const float constants[]{
+-            1, 1, HudGain(settings::Active()), 1, kEncodeNothing, 0, 0, 0};
++            1, 1, HudGain(Levels()), 1, kEncodeNothing, 0, 0, 0};
+         IDirect3DBaseTexture9* const layers[]{ui, g_objects.picture};
+         drawn = DrawQuad(device, surface,
+                          Shader(device, g_objects.outputShader, bytecode::kOutput),
+@@ -557,7 +566,7 @@ void UpdateColorSpace(IDirect3DDevice9* device,
+ }
+ 
+ void Present(IDirect3DDevice9* device) {
+-    const settings::GraphicsSettings settings = settings::Active();
++    const settings::GraphicsSettings settings = Levels();
+     IDirect3DSurface9* backBuffer{};
+     D3DSURFACE_DESC description{};
+     if (FAILED(Raw(device, kGetBackBuffer, 0u, 0u, D3DBACKBUFFER_TYPE_MONO,
+@@ -926,7 +935,7 @@ bool MeasureBoost(IDirect3DDevice9* device, IDirect3DBaseTexture9* scene,
+     }
+     std::swap(g_objects.limits[0], g_objects.limits[1]);
+     const bool first = !g_objects.limits[1];
+-    const settings::GraphicsSettings settings = settings::Active();
++    const settings::GraphicsSettings settings = Levels();
+     const float display[]{settings.hdrPaperWhite, settings.hdrPeak,
+                           first ? 1.0f : boost.release, 0};
+     IDirect3DBaseTexture9* const sources[]{g_objects.meter.back(),
+@@ -1278,7 +1287,7 @@ void AfterOverlay(IDirect3DDevice9* device) {
+     g_finalSurface = nullptr;
+     g_hasPicture = false;
+     g_boostDone = false;
+-    highlights::BeginFrame(settings::Active(), g_status == Status::Hdr);
++    highlights::BeginFrame(Levels(), g_status == Status::Hdr);
+     ReadBlendStates(device);
+ }
+ 
+diff --git a/src/d3d9/hdr/output.hlsl b/src/d3d9/hdr/output.hlsl
+index 7e9e296..f5565ee 100644
+--- a/src/d3d9/hdr/output.hlsl
++++ b/src/d3d9/hdr/output.hlsl
+@@ -4,27 +4,39 @@ sampler2D pictureMap : register(s1); // HUD-less picture, FP16, white = 1
+ float4 levels : register(c0);        // paper white, peak (both nits / 80), HUD gain, has picture
+ float4 mode : register(c1);          // x: 0 = SDR, 1 = scRGB, 2 = layers merged only
+ 
++// Untouched up to paper white, then rolled off towards the display's peak.
++// One factor for all channels keeps the hue.
++float3 RollOff(float3 picture) {
++    const float brightest = max(picture.r, max(picture.g, picture.b));
++    const float light = pow(max(brightest, 1), 2.2) * levels.x;
++    const float range = max(levels.y - levels.x, 0.001);
++    const float rolled = levels.x + range * (1 - exp(-(light - levels.x) / range));
++    return picture * pow(rolled / light, 1 / 2.2);
++}
++
+ float4 main(float2 uv : TEXCOORD0) : COLOR {
+     const float4 ui = tex2D(uiMap, uv);
+     float3 color = levels.z * ui.rgb; // no picture: all of it is interface
+     if (levels.w > 0) {
+         const float3 picture = max(tex2D(pictureMap, uv).rgb, 0);
+         // What the game had before the HUD, as stored in 8 bits. The rest of
+-        // ui.rgb is what the HUD added (or took away).
++        // ui.rgb is what the HUD added, at its own brightness, or took away
++        // from the picture.
+         const float3 stored = floor(saturate(picture) * 255 + 0.5) / 255;
+         const float through = 1 - ui.a;
+-        color = picture * through + levels.z * (ui.rgb - stored * through);
++        const float3 hud = ui.rgb - stored * through;
++        // The HUD isn't rolled off, so its white is as bright as asked for
++        color = (mode.x > 1.5 ? picture : RollOff(picture)) * through +
++                (hud > 0 ? levels.z * hud : hud);
+     }
+-    if (mode.x < 0.5) return float4(ui.rgb, 1);
+-    if (mode.x > 1.5) return float4(max(color, 0), 1);
+-
+-    // The game works in gamma space throughout: decode once, here.
+-    const float3 light = pow(max(color, 0), 2.2) * levels.x;
+-    const float brightest = max(light.r, max(light.g, light.b));
+-    const float range = max(levels.y - levels.x, 0.001);
+-    // Untouched up to paper white, then rolled off towards the display's peak.
+-    // One factor for all channels keeps the hue.
+-    const float rolled = levels.x + range * (1 - exp(-(brightest - levels.x) / range));
+-    const float factor = brightest > levels.x ? rolled / brightest : 1;
+-    return float4(light * factor, 1);
++    color = max(color, 0);
++    if (mode.x < 0.5) {
++        color = ui.rgb;
++    } else if (mode.x < 1.5) {
++        // The game works in gamma space throughout: decode once, here.
++        const float3 light = pow(color, 2.2) * levels.x;
++        const float brightest = max(light.r, max(light.g, light.b));
++        color = light * min(levels.y / max(brightest, 0.001), 1);
++    }
++    return float4(color, 1);
+ }
+diff --git a/src/overlay/panels/graphics_panel.cpp b/src/overlay/panels/graphics_panel.cpp
+index 81f906d..f7fdcf9 100644
+--- a/src/overlay/panels/graphics_panel.cpp
++++ b/src/overlay/panels/graphics_panel.cpp
+@@ -300,10 +300,10 @@ void DrawHdrSettings() {
+         ImGui::BeginDisabled(status != Status::Hdr);
+         DrawHdrSlider(
+             "Paper white", "Brightness of a white surface in the 3D picture",
+-            "##HdrPaperWhite", g_settings.hdrPaperWhite, 80.0f, 400.0f, 1.0f);
++            "##HdrPaperWhite", g_settings.hdrPaperWhite, 80.0f, 600.0f, 1.0f);
+         DrawHdrSlider(
+             "HUD brightness", "Brightness of white in the HUD and menus",
+-            "##HdrHudBrightness", g_settings.hdrHudBrightness, 80.0f, 400.0f,
++            "##HdrHudBrightness", g_settings.hdrHudBrightness, 80.0f, 600.0f,
+             1.0f);
+         DrawHdrSlider(
+             "Peak brightness", "The brightest your display can show in a small area",
+diff --git a/src/overlay/panels/pulse_panel.cpp b/src/overlay/panels/pulse_panel.cpp
+index 26d827f..1bebfec 100644
+--- a/src/overlay/panels/pulse_panel.cpp
++++ b/src/overlay/panels/pulse_panel.cpp
+@@ -27,10 +27,10 @@ struct Level {
+ constexpr Level kLevels[]{
+     {"HDR.HudWhite", "HUD and menu brightness",
+      "How bright white is in the HUD and menus",
+-     &pulse::Settings::hdrHud, 80.0f, 400.0f, 1.0f, "%.0f nits"},
++     &pulse::Settings::hdrHud, 80.0f, 600.0f, 1.0f, "%.0f nits"},
+     {"HDR.PictureWhite", "Picture brightness",
+      "How bright normal white is in the 3D picture",
+-     &pulse::Settings::hdrPicture, 80.0f, 400.0f, 1.0f, "%.0f nits"},
++     &pulse::Settings::hdrPicture, 80.0f, 600.0f, 1.0f, "%.0f nits"},
+     {"HDR.Peak", "Brightest highlight",
+      "The most your display can show in a small area",
+      &pulse::Settings::hdrPeak, 400.0f, 4000.0f, 10.0f, "%.0f nits"},
+diff --git a/src/pulse/settings.cpp b/src/pulse/settings.cpp
+index 39c3ccc..b4629ee 100644
+--- a/src/pulse/settings.cpp
++++ b/src/pulse/settings.cpp
+@@ -137,8 +137,8 @@ constexpr bool kNextStart = false;
+ // quiver/quiver-options.toml describes the same keys: keep `live` in step
+ const Key kKeys[]{
+     PULSE_KEY("HDR.Enabled", kNextStart, Read(s.hdr, t)),
+-    PULSE_KEY("HDR.PictureWhite", kLive, Read(s.hdrPicture, t, 80.0f, 400.0f)),
+-    PULSE_KEY("HDR.HudWhite", kLive, Read(s.hdrHud, t, 80.0f, 400.0f)),
++    PULSE_KEY("HDR.PictureWhite", kLive, Read(s.hdrPicture, t, 80.0f, 600.0f)),
++    PULSE_KEY("HDR.HudWhite", kLive, Read(s.hdrHud, t, 80.0f, 600.0f)),
+     PULSE_KEY("HDR.Peak", kLive, Read(s.hdrPeak, t, 400.0f, 10000.0f)),
+     PULSE_KEY("HDR.SkyAndSun", kLive, Read(s.hdrSkyAndSun, t, 0.0f, 3.0f)),
+     PULSE_KEY("HDR.CrystalSparkle", kLive,
+diff --git a/src/pulse/settings.h b/src/pulse/settings.h
+index ec5ec1f..9dc5a8e 100644
+--- a/src/pulse/settings.h
++++ b/src/pulse/settings.h
+@@ -38,8 +38,8 @@ struct Size {
+ struct Settings {
+     // Brightness levels are in nits
+     bool hdr{false};
+-    float hdrPicture{203.0f};
+-    float hdrHud{203.0f};
++    float hdrPicture{300.0f};  // no brighter than the peak, nor is the HUD
++    float hdrHud{400.0f};
+     float hdrPeak{1000.0f};
+     // Added highlights, 0 = off
+     float hdrSkyAndSun{0.0f};
+diff --git a/src/settings/graphics_settings.cpp b/src/settings/graphics_settings.cpp
+index ee753a4..a93a44b 100644
+--- a/src/settings/graphics_settings.cpp
++++ b/src/settings/graphics_settings.cpp
+@@ -144,8 +144,8 @@ void Normalize(GraphicsSettings& value) {
+         if (!std::isfinite(level)) level = fallback;
+         level = std::clamp(level, low, high);
+     };
+-    keepWithin(value.hdrPaperWhite, 203.0f, 80.0f, 400.0f);
+-    keepWithin(value.hdrHudBrightness, 203.0f, 80.0f, 400.0f);
++    keepWithin(value.hdrPaperWhite, 300.0f, 80.0f, 600.0f);
++    keepWithin(value.hdrHudBrightness, 400.0f, 80.0f, 600.0f);
+     keepWithin(value.hdrPeak, 1000.0f, 400.0f, 10000.0f);
+     keepWithin(value.hdrCrystalSparkle, 0.0f, 0.0f, 3.0f);
+     keepWithin(value.hdrSkyAndSun, 0.0f, 0.0f, 3.0f);
+diff --git a/src/settings/graphics_settings.h b/src/settings/graphics_settings.h
+index 727a89c..b93d56b 100644
+--- a/src/settings/graphics_settings.h
++++ b/src/settings/graphics_settings.h
+@@ -40,8 +40,8 @@ struct GraphicsSettings {
+     bool ff13HardwareShadowPcf{false};
+     // XIII only. Brightness levels are in nits
+     bool hdr{false};
+-    float hdrPaperWhite{203.0f};
+-    float hdrHudBrightness{203.0f};
++    float hdrPaperWhite{300.0f};
++    float hdrHudBrightness{400.0f};
+     float hdrPeak{1000.0f};
+     // Highlight boost, 0 to 3: added by NovaFix, not in the game
+     float hdrCrystalSparkle{0.0f};
+diff --git a/tests/pulse/settings_test.cpp b/tests/pulse/settings_test.cpp
+index bce91a2..3f03073 100644
+--- a/tests/pulse/settings_test.cpp
++++ b/tests/pulse/settings_test.cpp
+@@ -114,7 +114,7 @@ void ReadsTheFile() {
+     CHECK(pulse::Managed());
+     CHECK(s.hdr);
+     CHECK(s.hdrPicture == 250.0f);
+-    CHECK(s.hdrHud == 203.0f);  // out of range: the default stays
++    CHECK(s.hdrHud == 400.0f);  // out of range: the default stays
+     CHECK(s.hdrPeak == 1500.0f);
+     CHECK(s.windowMode == pulse::WindowMode::Windowed);
+     CHECK(s.windowSize.width == 2560u && s.windowSize.height == 1440u);
