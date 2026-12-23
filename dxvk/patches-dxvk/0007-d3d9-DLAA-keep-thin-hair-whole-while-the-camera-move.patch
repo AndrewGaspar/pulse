@@ -1,0 +1,135 @@
+From d3aafca7555d02540918df3b16ef0a652110e2f5 Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:33:12 -0700
+Subject: [PATCH 7/8] [d3d9] DLAA: keep thin hair whole while the camera moves
+
+DLSS averages the pattern of dithered hair while the camera rests. In
+motion the pattern shows as dots, and thin strands are lost. So while the
+camera moves, move the reference of each pixel most of the way (5/7)
+towards a fixed one. The change takes a quarter of a second, because hair
+gets fuller with it and an instant switch can be seen.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_pulse.cpp  | 17 +++++++++++++++++
+ src/d3d9/d3d9_pulse.h    | 13 ++++++++++---
+ src/d3d9/d3d9_shader.cpp | 15 +++++++++++++--
+ 3 files changed, 40 insertions(+), 5 deletions(-)
+
+diff --git a/src/d3d9/d3d9_pulse.cpp b/src/d3d9/d3d9_pulse.cpp
+index 17a0d1e5..ced5853b 100644
+--- a/src/d3d9/d3d9_pulse.cpp
++++ b/src/d3d9/d3d9_pulse.cpp
+@@ -317,6 +317,10 @@ namespace dxvk {
+         if (n == "jittersign") s.jitterSign = a;
+         if (n == "motion")     s.motion = int(a);
+         if (n == "focus")      s.focus = int(a);
++        if (n == "steadyturn") s.steadyTurn = a;
++        if (n == "steadymove") s.steadyMove = a;
++        if (n == "steadytime") s.steadyTime = a;
++        if (n == "steadyto")   s.steadyTo = a;
+         if (n == "marks")      s.marks = int(a);
+         if (n == "dither")     s.dither = int(a);
+         if (n == "view")       s.view = int(a);
+@@ -536,6 +540,18 @@ namespace dxvk {
+         m_cut = true;
+       }
+     }
++
++    // DLSS averages the pattern of dithered hair while the camera rests. When it moves, the pattern would
++    // show as dots, and thin strands would be gone.
++    // The game moves some cameras in steps, so a single frame says little about the speed.
++    m_turnSpeed = m_turnSpeed * std::exp(-m_lastFrameTime / 0.1) + (m_cut ? 0.0 : m_turned / 0.1);
++    m_moveSpeed = m_moveSpeed * std::exp(-m_lastFrameTime / 0.1) + (m_cut ? 0.0 : m_moved / 0.1);
++    double limit = m_steadyAlpha ? 0.6 : 1.0;
++    m_steadyAlpha = m_turnSpeed > limit * m_set.steadyTurn || m_moveSpeed > limit * m_set.steadyMove;
++
++    // Hair gets fuller with less of the pattern, so change over gradually, and keep a little of it for soft tips
++    double step = m_set.steadyTo * m_lastFrameTime / std::max(double(m_set.steadyTime), 0.001);
++    m_steady = std::clamp(m_steady + (m_steadyAlpha ? step : -step), 0.0, double(m_set.steadyTo));
+   }
+ 
+ 
+@@ -1117,6 +1133,7 @@ namespace dxvk {
+     // The game runs up to two frames ahead, so a slow frame shows up in later ones
+     m_frameTimes[m_frame % m_frameTimes.size()] = std::clamp(std::chrono::duration<double>(now - m_presentTime).count(), 0.0, 0.1);
+     m_frameTime = *std::max_element(m_frameTimes.begin(), m_frameTimes.end());
++    m_lastFrameTime = std::chrono::duration<double>(now - m_presentTime).count();
+     m_presentTime = now;
+ 
+     if (m_scene != nullptr) {
+diff --git a/src/d3d9/d3d9_pulse.h b/src/d3d9/d3d9_pulse.h
+index 755d2177..f906fba4 100644
+--- a/src/d3d9/d3d9_pulse.h
++++ b/src/d3d9/d3d9_pulse.h
+@@ -67,6 +67,9 @@ namespace dxvk {
+     int   motion = 1;           // write motion vectors
+     int   focus  = 1;           // smooth the edges of depth of field
+     int   dither = 1;           // dither the alpha test where the game asks for alpha to coverage
++    float steadyTurn = 6.0f, steadyMove = 1.5f;   // the camera moves from this speed on, degrees and units per second
++    float steadyTime = 0.25f;   // seconds to change over
++    float steadyTo   = 5.0f / 7.0f;   // how far, in sevenths
+     int   marks  = 1;           // smooth the HDR mod's marks in alpha
+     int   view   = 0;           // show the motion vectors on screen
+     float viewScale = 0.05f;    // brightness per pixel of motion
+@@ -141,7 +144,9 @@ namespace dxvk {
+ 
+     /** True if the current draw's alpha test stands in for alpha to coverage, which needs more than one sample. */
+     bool DitherAlpha() const { return m_ditherAlpha; }
+-    uint8_t DitherOffset() const { return uint8_t(m_frame * 159u); }
++    /** Upper five bits: start of this frame's pattern. Lower three: how much of the pattern gives way to
++     *  one fixed reference for all pixels, from 0 to 7, while the camera moves */
++    uint8_t DitherOffset() const { return uint8_t(((m_frame * 159u) & 0xf8u) | uint32_t(m_steady * 7.0 + 0.5)); }
+ 
+     /** Float constants to use in place of the application's, or null. */
+     const Vector4* VsConstants() const { return m_vsConstants; }
+@@ -184,9 +189,11 @@ namespace dxvk {
+     uint32_t    m_screenW = 0u, m_screenH = 0u, m_phase = 0u;
+     std::array<float, 4> m_adjust = { };
+     bool        m_prePass = false, m_cut = true, m_busy = false, m_sceneDone = false, m_bound1 = false, m_objectCleared = false;
+-    bool        m_ditherAlpha = false;
++    bool        m_ditherAlpha = false, m_steadyAlpha = false;
++    double      m_turnSpeed = 0.0, m_moveSpeed = 0.0;   // of the camera, over the last tenth of a second
++    double      m_steady = 0.0;
+     uint32_t    m_ditherFrame = 0u, m_dithered = 0u;
+-    double      m_moved = 0.0, m_turned = 0.0, m_frameTime = 0.0;   // seconds
++    double      m_moved = 0.0, m_turned = 0.0, m_frameTime = 0.0, m_lastFrameTime = 0.0;   // seconds
+     std::array<double, 3> m_frameTimes = { };
+     dxvk::high_resolution_clock::time_point m_presentTime = { };
+ 
+diff --git a/src/d3d9/d3d9_shader.cpp b/src/d3d9/d3d9_shader.cpp
+index 99f76da8..a11399bc 100644
+--- a/src/d3d9/d3d9_shader.cpp
++++ b/src/d3d9/d3d9_shader.cpp
+@@ -296,8 +296,12 @@ namespace dxvk {
+       using namespace dxbc_spv;
+ 
+       // Alpha as coverage: each pixel and frame has its own reference from 1 to 255, spread evenly over
+-      // neighbours (R2 sequence). The value in push data changes with each frame.
+-      auto dithered = alphaRef;
++      // neighbours (R2 sequence). The value in push data changes with each frame. Its lower three bits
++      // move all references towards a fixed one, for when the camera moves.
++      constexpr uint32_t SteadyRef = 80u;
++
++      auto steady = m_builder.addBefore(ref, ir::Op::IAnd(ir::ScalarType::eU32, alphaRef, m_builder.makeConstant(7u)));
++      auto dithered = m_builder.addBefore(ref, ir::Op::IAnd(ir::ScalarType::eU32, alphaRef, m_builder.makeConstant(0xf8u)));
+ 
+       for (uint32_t i = 0u; i < 2u; i++) {
+         auto coord = m_builder.addBefore(ref, ir::Op::InputLoad(ir::ScalarType::eF32, m_pixelPosition, m_builder.makeConstant(i)));
+@@ -307,6 +311,13 @@ namespace dxvk {
+       }
+ 
+       dithered = m_builder.addBefore(ref, ir::Op::IAnd(ir::ScalarType::eU32, dithered, m_builder.makeConstant(255u)));
++
++      // (dithered * (7 - steady) + SteadyRef * steady) / 7
++      auto pattern = m_builder.addBefore(ref, ir::Op::ISub(ir::ScalarType::eU32, m_builder.makeConstant(7u), steady));
++      pattern = m_builder.addBefore(ref, ir::Op::IMul(ir::ScalarType::eU32, dithered, pattern));
++      steady = m_builder.addBefore(ref, ir::Op::IMul(ir::ScalarType::eU32, steady, m_builder.makeConstant(SteadyRef)));
++      dithered = m_builder.addBefore(ref, ir::Op::IAdd(ir::ScalarType::eU32, pattern, steady));
++      dithered = m_builder.addBefore(ref, ir::Op::UDiv(ir::ScalarType::eU32, dithered, m_builder.makeConstant(7u)));
+       dithered = m_builder.addBefore(ref, ir::Op::UMax(ir::ScalarType::eU32, dithered, m_builder.makeConstant(1u)));
+ 
+       auto enable = emitSpecConstantLoad(offsetof(D3D9SpecData, alphaTest),
+-- 
+2.56.1
+

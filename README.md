@@ -90,7 +90,8 @@ RTX 5090, 5120x1440, HDR with all extras, no frame limit:
 
 With a still camera, hair and leaves are smoother than with 8x MSAA. Known faults:
 
-- In a picture taken while the camera turned, thin loose hairs were mostly lost with DLAA. MSAA kept them.
+- Thin loose hair looks a little fuller while the camera moves than when it rests. (Before 0.4.1 it was mostly lost in motion.)
+- The first start with DLAA shows its first picture about 6 seconds later, while the driver compiles DLSS's programs.
 - In the lab, the game sometimes stood still for 1 to 5 seconds inside the graphics driver, and one start with DLAA
   hung. The short stops happened with MSAA as well. The cause isn't known.
 

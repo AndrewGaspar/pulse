@@ -1,0 +1,36 @@
+From 9ff57d1ac8df0786efc7ff0104071e5eab629c57 Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:51:09 -0700
+Subject: [PATCH 8/8] [d3d9] Measure small camera turns without rounding
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_pulse.cpp | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/d3d9/d3d9_pulse.cpp b/src/d3d9/d3d9_pulse.cpp
+index ced5853b..086eb825 100644
+--- a/src/d3d9/d3d9_pulse.cpp
++++ b/src/d3d9/d3d9_pulse.cpp
+@@ -526,14 +526,15 @@ namespace dxvk {
+       // Movement of the camera between the two frames, in last frame's view space
+       Mat lastInverse, nowInverse;
+       if (Invert(m_last.view, lastInverse) && Invert(m_now.view, nowInverse)) {
+-        double distance = 0.0, trace = 0.0;
++        double distance = 0.0, turn = 0.0;
+         for (uint32_t i = 0; i < 3; i++)
+           distance += std::pow(nowInverse[12 + i] - lastInverse[12 + i], 2.0);
+         for (uint32_t i = 0; i < 3; i++)
+           for (uint32_t j = 0; j < 3; j++)
+-            trace += nowInverse[4 * i + j] * lastInverse[4 * i + j];
++            turn += std::pow(nowInverse[4 * i + j] - lastInverse[4 * i + j], 2.0);
+         m_moved = std::sqrt(distance);
+-        m_turned = std::acos(std::clamp((trace - 1.0) * 0.5, -1.0, 1.0)) * 57.29577951;
++        // From the difference, not the trace: that would turn rounding into degrees per second
++        m_turned = 2.0 * std::asin(std::min(std::sqrt(turn / 8.0), 1.0)) * 57.29577951;
+         // The game's own camera stays under 30 units and 200 degrees per second
+         m_cut = m_moved > 0.5 + 60.0 * m_frameTime || m_turned > 3.0 + 400.0 * m_frameTime;
+       } else {
+-- 
+2.56.1
+

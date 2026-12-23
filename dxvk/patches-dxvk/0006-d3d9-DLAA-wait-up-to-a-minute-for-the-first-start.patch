@@ -1,0 +1,50 @@
+From dfeea29f9ac1f1c3547f03665d4201056567dd7e Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:06:53 -0700
+Subject: [PATCH 6/8] [d3d9] DLAA: wait up to a minute for the first start
+
+The first time, and after an update of the driver or of DLSS, the driver
+compiles DLSS's CUDA programs before the helper is ready. That takes about
+8 seconds on a fast PC and could take more than the 20 that were allowed,
+which left the game without DLAA for the session. A helper that cannot
+start or dies still ends the wait at once.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_pulse.cpp      | 4 +++-
+ src/d3d9/d3d9_pulse_link.cpp | 4 ++--
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/d3d9/d3d9_pulse.cpp b/src/d3d9/d3d9_pulse.cpp
+index 09c39cee..17a0d1e5 100644
+--- a/src/d3d9/d3d9_pulse.cpp
++++ b/src/d3d9/d3d9_pulse.cpp
+@@ -105,7 +105,9 @@ namespace dxvk {
+     if (!m_decided) {
+       m_decided = true;
+ 
+-      if (!m_link->WaitReady(20000u)) {
++      // Under a second, but about 8 the first time, when the driver compiles DLSS. A helper that
++      // cannot start or dies ends the wait at once.
++      if (!m_link->WaitReady(60000u)) {
+         Logger::warn("Pulse: DLSS cannot be used, keeping the game's own anti-aliasing");
+         m_passive = true;
+         m_link->Shutdown();
+diff --git a/src/d3d9/d3d9_pulse_link.cpp b/src/d3d9/d3d9_pulse_link.cpp
+index ee0ce279..87323a78 100644
+--- a/src/d3d9/d3d9_pulse_link.cpp
++++ b/src/d3d9/d3d9_pulse_link.cpp
+@@ -6,8 +6,8 @@ namespace dxvk {
+ 
+   // The driver gives up on a wait after 5 seconds and the game loses its device
+   constexpr double   HangTime    = 0.4;    // seconds
+-  constexpr double   OpenTime    = 20.0;
+-  constexpr double   StartTime   = 30.0;
++  constexpr double   OpenTime    = 60.0;   // long, because the driver compiles DLSS the first time and after updates
++  constexpr double   StartTime   = 60.0;
+   constexpr double   HealthyTime = 60.0;   // after this long, earlier failures are forgotten
+   constexpr uint32_t MaxRestarts = 3u;
+ 
+-- 
+2.56.1
+

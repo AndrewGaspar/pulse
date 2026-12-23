@@ -2,7 +2,7 @@
 
 DLAA for the game: DXVK finds the 3D scene, gives it camera jitter and motion vectors, and has a 64-bit helper program run DLSS on it before bloom and HUD are drawn. Frame generation and stereo are to use the same parts. An altered version of DXVK, under DXVK's own zlib/libpng licence; not supported by its authors.
 
-A 32-bit `d3d9.dll` for NovaFix's local DXVK slot (`D3D9Backend=LocalDXVK`): the DXVK of GE-Proton11-19 (`167f9de1`) plus five patches, and `pulse-dlss.exe` (see [dlss/](dlss/README.md)).
+A 32-bit `d3d9.dll` for NovaFix's local DXVK slot (`D3D9Backend=LocalDXVK`): the DXVK of GE-Proton11-19 (`167f9de1`) plus eight patches, and `pulse-dlss.exe` (see [dlss/](dlss/README.md)).
 
 ## Build and use
 `DLSS_SDK=/path/to/DLSS ./build.sh OUTDIR` makes `dxvk.dll`, `dxvk.conf`, `pulse-dlss.exe` and a copy of NVIDIA's `nvngx_dlss.dll`. Put all four beside NovaFix's `d3d9.dll`. NVIDIA's files are not in this repository.
@@ -23,7 +23,7 @@ A 32-bit `d3d9.dll` for NovaFix's local DXVK slot (`D3D9Backend=LocalDXVK`): the
 There is no sharpening.
 
 ## When the helper fails
-- **DLSS can't be used at the start** (no helper, no NVIDIA card, no `nvngx_dlss.dll`): the game keeps its own multisampling for the whole session, without jitter. A slow start is waited for, 20 seconds at most.
+- **DLSS can't be used at the start** (no helper, no NVIDIA card, no `nvngx_dlss.dll`): the game keeps its own multisampling for the whole session, without jitter. A slow start is waited for, 60 seconds at most: the first one, and the first after an update of the driver or of DLSS, takes longer because the driver compiles DLSS's programs.
 - **The helper dies or hangs during play:** the frame shows the scene as drawn and the game goes on. There is no anti-aliasing until the helper is back, about 2 seconds later. After three restarts it stays away until the next launch; a minute of normal work clears the count.
 - **The game ends, in any way:** the helper ends too.
 
@@ -35,6 +35,9 @@ There is no sharpening.
 | patches-dxvk/0003 | Finds the 3D scene, turns off multisampling, applies jitter, writes motion vectors, detects camera cuts |
 | patches-dxvk/0004 | Sends the scene to the helper and puts the result in its place; the options above |
 | patches-dxvk/0005 | What else changes without multisampling: hair, depth of field, HDR marks, frames without `Present` |
+| patches-dxvk/0006 | Waits up to a minute for the first start of the helper |
+| patches-dxvk/0007 | Keeps thin hair whole while the camera moves |
+| patches-dxvk/0008 | Measures small camera turns without rounding, so that a resting camera counts as resting at any frame rate |
 | patches-dxbc-spirv/0001 | Room for a second set of vertex constants (last frame's) |
 
 ## How a frame looks
@@ -73,7 +76,7 @@ Read only with `d3d9.pulseTest = True`.
 ## Known faults
 - No anti-aliasing after the helper fails during play, until it is back
 - Presets L and M shimmer on still pictures
-- Thin loose hairs were mostly lost in a picture taken while the camera turned (one picture, cause not looked into yet)
+- Thin loose hair is a little fuller while the camera moves than when it rests (patch 0007; without it, most of it is lost in motion)
 
 ## Worth knowing
 - NovaFix's `MSAA=0` still leaves the game with 2 samples, so the patch removes multisampling itself.
