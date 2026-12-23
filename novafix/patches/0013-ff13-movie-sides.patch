@@ -1,0 +1,85 @@
+diff --git a/src/d3d9/hdr/hdr_pipeline.cpp b/src/d3d9/hdr/hdr_pipeline.cpp
+index a2cb957..9ed7e91 100644
+--- a/src/d3d9/hdr/hdr_pipeline.cpp
++++ b/src/d3d9/hdr/hdr_pipeline.cpp
+@@ -851,6 +851,7 @@ HRESULT STDMETHODCALLTYPE ClearHook(
+         color |= 0xFF000000u;
+         UnbindLights(self);
+         g_lightsLive = false;
++        g_hudDrawn = true; // so a movie drawn next goes over this
+     }
+     return Raw(self, kClear, count, rects, flags, color, depth, stencil);
+ }
+diff --git a/src/game/titles/ff13/rendering/movie_aspect.cpp b/src/game/titles/ff13/rendering/movie_aspect.cpp
+index dd73f67..f62d938 100644
+--- a/src/game/titles/ff13/rendering/movie_aspect.cpp
++++ b/src/game/titles/ff13/rendering/movie_aspect.cpp
+@@ -5,6 +5,9 @@
+ #include "patch/detour32.h"
+ #include "patch/relative_branch.h"
+ 
++#include <windows.h>
++#include <d3d9.h>
++
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+@@ -16,6 +19,7 @@ namespace {
+ constexpr std::uint32_t kPresentRva = 0x1008CF0u - 0x400000u;
+ constexpr std::uint32_t kPrimitiveCallRva = 0x1009168u - 0x400000u;
+ constexpr std::uint32_t kPrimitiveRva = 0xEB72F0u - 0x400000u;
++constexpr std::uint32_t kDeviceRva = 0x283EAC0u - 0x400000u;
+ constexpr std::array<std::byte, 9> kPresentPrefix{
+     std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC},
+     std::byte{0x83}, std::byte{0xEC}, std::byte{0x20},
+@@ -30,6 +34,7 @@ using PrimitiveFn = void (__cdecl*)(int, int, int, int, const void*);
+ patch::Detour32 g_presentDetour;
+ PresentFn g_present{};
+ PrimitiveFn g_primitive{};
++IDirect3DDevice9* const* g_device{};
+ thread_local display::AspectFitScale g_fit{};
+ 
+ void* __fastcall PresentHook(void* movie, void*, void* destination,
+@@ -53,6 +58,16 @@ void* __fastcall PresentHook(void* movie, void*, void* destination,
+     return result;
+ }
+ 
++// The game's quad covers the whole target, so nothing clears it first. Around the
++// fitted quad the last picture before the movie would stay. Movies aren't blended
++void ClearAroundMovie() {
++    IDirect3DDevice9* const device = g_device ? *g_device : nullptr;
++    if (device) {
++        device->Clear(0u, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 0),
++                      1.0f, 0u);
++    }
++}
++
+ void __cdecl PrimitiveHook(int primitive, int count, int format,
+                            int stride, const void* vertices) {
+     struct Vertex {
+@@ -72,6 +87,7 @@ void __cdecl PrimitiveHook(int primitive, int count, int format,
+         vertex.x *= g_fit.x;
+         vertex.y *= g_fit.y;
+     }
++    ClearAroundMovie();
+     g_primitive(primitive, count, format, stride, corrected.data());
+ }
+ 
+@@ -92,6 +108,9 @@ void Prepare(const ImageView& image) {
+     const auto bytes = image.At(kPrimitiveRva, 1u);
+     g_primitive = bytes ? reinterpret_cast<PrimitiveFn>(
+         const_cast<std::byte*>(bytes->data())) : nullptr;
++    const auto device = image.At(kDeviceRva, sizeof(IDirect3DDevice9*));
++    g_device = device ? reinterpret_cast<IDirect3DDevice9* const*>(
++        device->data()) : nullptr;
+ }
+ 
+ bool InstallPresentDetour(const ImageView& image) {
+@@ -105,6 +124,7 @@ bool InstallPresentDetour(const ImageView& image) {
+ void Revert() {
+     g_presentDetour.RevertAndClear(g_present);
+     g_primitive = nullptr;
++    g_device = nullptr;
+ }
+ 
+ } // namespace novafix::game::ff13_movie_aspect

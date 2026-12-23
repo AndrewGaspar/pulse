@@ -1,0 +1,821 @@
+diff --git a/src/d3d9/hdr/hdr_pipeline.cpp b/src/d3d9/hdr/hdr_pipeline.cpp
+index 9ed7e91..5940bf6 100644
+--- a/src/d3d9/hdr/hdr_pipeline.cpp
++++ b/src/d3d9/hdr/hdr_pipeline.cpp
+@@ -75,11 +75,14 @@ enum Slot : std::size_t {
+     kGetSwapChain = 14, kGetBackBuffer = 18, kCreateTexture = 23,
+     kCreateRenderTarget = 28, kStretchRect = 34, kColorFill = 35,
+     kSetRenderTarget = 37, kGetRenderTarget = 38, kSetDepthStencilSurface = 39,
+-    kGetDepthStencilSurface = 40, kClear = 43, kSetRenderState = 57,
+-    kGetRenderState = 58, kCreateStateBlock = 59, kGetTexture = 64,
+-    kSetTexture = 65, kSetSamplerState = 69, kDrawPrimitive = 81,
+-    kDrawIndexedPrimitive = 82, kDrawPrimitiveUp = 83,
+-    kDrawIndexedPrimitiveUp = 84, kSetFvf = 89, kSetVertexShader = 92,
++    kGetDepthStencilSurface = 40, kClear = 43, kSetViewport = 47,
++    kGetViewport = 48, kSetRenderState = 57, kGetRenderState = 58,
++    kGetTexture = 64, kSetTexture = 65, kGetSamplerState = 68,
++    kSetSamplerState = 69, kSetScissorRect = 75, kGetScissorRect = 76,
++    kDrawPrimitive = 81, kDrawIndexedPrimitive = 82, kDrawPrimitiveUp = 83,
++    kDrawIndexedPrimitiveUp = 84, kSetVertexDeclaration = 87,
++    kGetVertexDeclaration = 88, kSetFvf = 89, kSetVertexShader = 92,
++    kGetVertexShader = 93, kSetStreamSource = 100, kGetStreamSource = 101,
+     kCreatePixelShader = 106, kSetPixelShader = 107, kGetPixelShader = 108,
+     kSetPixelShaderConstantF = 109, kGetPixelShaderConstantF = 110, kSlotCount = 119,
+ };
+@@ -114,7 +117,6 @@ struct Objects {
+     IDirect3DTexture9* snapshot{}; // both layers, as the game last copied them
+     IDirect3DTexture9* scratch{};
+     IDirect3DTexture9* lights{};   // the HUD's light above its white (hud_lights.h)
+-    IDirect3DStateBlock9* state{};
+     IDirect3DPixelShader9* copyShader{};
+     IDirect3DPixelShader9* outputShader{};
+     IDirect3DPixelShader9* zeroShader{};
+@@ -135,7 +137,6 @@ ULONG OwnedReferences() {
+           static_cast<const void*>(g_objects.snapshot),
+           static_cast<const void*>(g_objects.scratch),
+           static_cast<const void*>(g_objects.lights),
+-          static_cast<const void*>(g_objects.state),
+           static_cast<const void*>(g_objects.copyShader),
+           static_cast<const void*>(g_objects.outputShader),
+           static_cast<const void*>(g_objects.zeroShader),
+@@ -159,7 +160,6 @@ void ReleaseObjects() {
+     Release(g_objects.snapshot);
+     Release(g_objects.scratch);
+     Release(g_objects.lights);
+-    Release(g_objects.state);
+     Release(g_objects.copyShader);
+     Release(g_objects.outputShader);
+     Release(g_objects.zeroShader);
+@@ -226,6 +226,69 @@ void WriteState(IDirect3DDevice9* device, D3DRENDERSTATETYPE state, DWORD value)
+     Raw(device, kSetRenderState, state, value);
+ }
+ 
++// The shader the game has set. Asking the device for it costs more than a draw.
++struct {
++    IDirect3DPixelShader9* shader{};
++    bool known{};
++    bool roleKnown{};
++    highlights::Shader* role{};
++    std::array<IDirect3DPixelShader9*, 2> variants{}; // hud_lights.h, by lit
++    std::array<bool, 2> variantsKnown{};
++} g_bound;
++
++// One of ours that the device has in its place, or null. It stays for the draws
++// that follow, and meanwhile the game's own is kept alive for it.
++IDirect3DPixelShader9* g_standIn{};
++
++void NoteShader(IDirect3DPixelShader9* shader) {
++    g_bound = {};
++    g_bound.shader = shader;
++    g_bound.known = true;
++}
++
++IDirect3DPixelShader9* GameShader(IDirect3DDevice9* device) {
++    if (!g_bound.known) {
++        IDirect3DPixelShader9* shader{};
++        Raw(device, kGetPixelShader, &shader);
++        NoteShader(shader);
++        Release(shader); // the device still holds it
++    }
++    return g_bound.shader;
++}
++
++// Null stands for the game's own.
++void UseShader(IDirect3DDevice9* device, IDirect3DPixelShader9* standIn) {
++    if (standIn == g_standIn) return;
++    IDirect3DPixelShader9* const game = GameShader(device);
++    if (!g_standIn) game->AddRef();
++    Raw(device, kSetPixelShader, standIn ? standIn : game);
++    if (!standIn) game->Release();
++    g_standIn = standIn;
++}
++
++// What blended draws do to the marks in the scene's alpha (highlights.h)
++enum class SceneAlpha { Game, Fades, Keeps };
++SceneAlpha g_sceneAlpha{SceneAlpha::Game};
++
++void UseSceneAlpha(IDirect3DDevice9* device, SceneAlpha wanted) {
++    if (wanted == g_sceneAlpha) return;
++    if (wanted == SceneAlpha::Game) {
++        WriteState(device, D3DRS_SEPARATEALPHABLENDENABLE, g_blend.separate);
++        WriteState(device, D3DRS_SRCBLENDALPHA, g_blend.sourceAlpha);
++        WriteState(device, D3DRS_DESTBLENDALPHA, g_blend.destinationAlpha);
++        WriteState(device, D3DRS_BLENDOPALPHA, g_blend.operationAlpha);
++    } else {
++        if (g_sceneAlpha == SceneAlpha::Game) {
++            WriteState(device, D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
++            WriteState(device, D3DRS_SRCBLENDALPHA, D3DBLEND_ZERO);
++            WriteState(device, D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
++        }
++        WriteState(device, D3DRS_DESTBLENDALPHA,
++                   wanted == SceneAlpha::Fades ? D3DBLEND_INVSRCALPHA : D3DBLEND_ONE);
++    }
++    g_sceneAlpha = wanted;
++}
++
+ DWORD* TrackedState(D3DRENDERSTATETYPE state) {
+     switch (state) {
+     case D3DRS_ALPHABLENDENABLE: return &g_blend.enable;
+@@ -317,6 +380,7 @@ void NoteTarget(IDirect3DDevice9* device, IDirect3DSurface9* surface) {
+     if (g_targetIsHud && !hud) RestoreCoverageStates(device);
+     g_targetIsHud = hud;
+     if (!g_coverageApplied) ReadBlendStates(device);
++    g_bound.known = false;
+ }
+ 
+ template <std::size_t N>
+@@ -379,7 +443,21 @@ struct {
+     std::array<float, 4> constant{};
+ } g_beforeLights{};
+ 
+-void UnbindLights(IDirect3DDevice9* device) {
++constexpr DWORD kUnknownMask = ~DWORD{0};
++DWORD g_lightsMask{kUnknownMask}; // what may be written to the second target
++
++// Turning it off and on again makes DXVK set up both targets anew.
++void UseLightsMask(IDirect3DDevice9* device, DWORD mask) {
++    if (mask == g_lightsMask) return;
++    WriteState(device, D3DRS_COLORWRITEENABLE1, mask);
++    g_lightsMask = mask;
++}
++
++// Gives the device back everything that stays in place between draws, except
++// the coverage states.
++void Settle(IDirect3DDevice9* device) {
++    UseShader(device, nullptr);
++    UseSceneAlpha(device, SceneAlpha::Game);
+     if (!g_lightsBound) return;
+     g_lightsBound = false;
+     Raw(device, kSetRenderTarget, DWORD{1}, static_cast<IDirect3DSurface9*>(nullptr));
+@@ -408,113 +486,198 @@ bool BindLights(IDirect3DDevice9* device) {
+     g_beforeLights.writeMask = ReadState(device, D3DRS_COLORWRITEENABLE1);
+     Raw(device, kGetPixelShaderConstantF, hud_lights::kShareConstant,
+         g_beforeLights.constant.data(), 1u);
++    g_lightsMask = kUnknownMask;
+     return true;
+ }
+ 
+-IDirect3DPixelShader9* LightsShader(IDirect3DDevice9* device,
+-                                    IDirect3DPixelShader9* shader) {
++IDirect3DPixelShader9* LightsShader(IDirect3DDevice9* device, bool lit) {
++    IDirect3DPixelShader9* const shader = GameShader(device);
++    if (!shader || g_bound.variantsKnown[lit]) return g_bound.variants[lit];
+     bool known = false;
+-    IDirect3DPixelShader9* variant = hud_lights::Variant(shader, known);
+-    if (known || !shader) return variant;
+-    const std::vector<DWORD> code = hud_lights::VariantBytecode(shader);
+-    const HRESULT result = code.empty()
+-        ? E_NOTIMPL : Raw(device, kCreatePixelShader, code.data(), &variant);
+-    if (FAILED(result)) {
+-        variant = nullptr;
+-        LogWarning("HDR: a HUD shader can't carry extra light: 0x%08lX",
+-                   static_cast<unsigned long>(result));
++    IDirect3DPixelShader9* variant = hud_lights::Variant(shader, lit, known);
++    if (!known) {
++        const std::vector<DWORD> code = hud_lights::VariantBytecode(shader, lit);
++        const HRESULT result = code.empty()
++            ? E_NOTIMPL : Raw(device, kCreatePixelShader, code.data(), &variant);
++        if (FAILED(result)) {
++            variant = nullptr;
++            LogWarning("HDR: a HUD shader can't carry extra light: 0x%08lX",
++                       static_cast<unsigned long>(result));
++        }
++        hud_lights::AddVariant(shader, lit, variant);
+     }
+-    hud_lights::AddVariant(shader, variant);
++    g_bound.variants[lit] = variant;
++    g_bound.variantsKnown[lit] = true;
+     return variant;
+ }
+ 
+ // A HUD draw while the second target is there.
+ template <typename Draw>
+ HRESULT DrawWithLights(IDirect3DDevice9* device, const Draw& draw) {
+-    IDirect3DPixelShader9* shader{};
+-    Raw(device, kGetPixelShader, &shader);
+-    IDirect3DPixelShader9* const variant = LightsShader(device, shader);
++    const float share = hud_lights::CurrentShare();
++    const bool lit = share > 0.0f;
++    IDirect3DPixelShader9* const variant = LightsShader(device, lit);
+     // Without a variant nothing is written there
+-    WriteState(device, D3DRS_COLORWRITEENABLE1, variant ? g_blend.writeMask & 7u : 0u);
+-    if (variant) {
+-        const float share = hud_lights::CurrentShare();
++    UseLightsMask(device, variant ? g_blend.writeMask & 7u : 0u);
++    if (variant && lit) {
+         const float constant[]{share, share, share, 1.0f};
+         Raw(device, kSetPixelShaderConstantF, hud_lights::kShareConstant,
+             static_cast<const float*>(constant), 1u);
+-        Raw(device, kSetPixelShader, variant);
+     }
+-    const HRESULT result = draw();
+-    if (variant) Raw(device, kSetPixelShader, shader);
+-    WriteState(device, D3DRS_COLORWRITEENABLE1, 0u);
+-    Release(shader);
+-    return result;
++    UseShader(device, variant);
++    return draw();
+ }
+ 
+-// Draws one full-target triangle strip and puts every state back.
++constexpr std::pair<D3DRENDERSTATETYPE, DWORD> kQuadStates[]{
++    {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE},
++    {D3DRS_ZENABLE, FALSE},          {D3DRS_STENCILENABLE, FALSE},
++    {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_CULLMODE, D3DCULL_NONE},
++    {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_FOGENABLE, FALSE},
++    {D3DRS_SRGBWRITEENABLE, FALSE},  {D3DRS_CLIPPLANEENABLE, 0},
++    {D3DRS_COLORWRITEENABLE, kAllChannels}};
++constexpr D3DSAMPLERSTATETYPE kQuadSampler[]{
++    D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER,
++    D3DSAMP_SRGBTEXTURE, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV};
++
++// Draws full-target triangle strips and at the end puts back every state they
++// change. A state block of everything would take several times as long.
++class Quads {
++public:
++    // `stages` and `constants`: the most textures and registers a quad uses
++    Quads(IDirect3DDevice9* device, std::size_t stages, std::size_t constants)
++        : device_(device), stages_(static_cast<DWORD>(stages)),
++          constants_(static_cast<UINT>(constants)) {
++        Settle(device);
++        usable_ = stages <= kMaxStages && constants <= kMaxConstants;
++        if (!usable_) return;
++        Raw(device, kGetRenderTarget, DWORD{0}, &target_);
++        Raw(device, kGetDepthStencilSurface, &depth_);
++        Raw(device, kGetViewport, &viewport_);
++        Raw(device, kGetScissorRect, &scissor_);
++        for (std::size_t i = 0; i < std::size(kQuadStates); ++i) {
++            states_[i] = ReadState(device, kQuadStates[i].first);
++        }
++        for (DWORD stage = 0; stage < stages_; ++stage) {
++            Raw(device, kGetTexture, stage, &textures_[stage]);
++            for (std::size_t i = 0; i < std::size(kQuadSampler); ++i) {
++                Raw(device, kGetSamplerState, stage, kQuadSampler[i],
++                    &samplers_[stage][i]);
++            }
++        }
++        Raw(device, kGetVertexShader, &vertexShader_);
++        Raw(device, kGetVertexDeclaration, &declaration_);
++        Raw(device, kGetPixelShader, &pixelShader_);
++        Raw(device, kGetStreamSource, 0u, &stream_, &streamOffset_, &streamStride_);
++        if (constants_) {
++            Raw(device, kGetPixelShaderConstantF, 0u, values_.data(), constants_);
++        }
++
++        Raw(device, kSetDepthStencilSurface, static_cast<IDirect3DSurface9*>(nullptr));
++        for (const auto& [state, value] : kQuadStates) WriteState(device, state, value);
++        Raw(device, kSetVertexShader, static_cast<IDirect3DVertexShader9*>(nullptr));
++        Raw(device, kSetFvf, static_cast<DWORD>(D3DFVF_XYZRHW | D3DFVF_TEX1));
++    }
++
++    ~Quads() {
++        if (!usable_) return;
++        Raw(device_, kSetRenderTarget, DWORD{0}, target_);
++        Raw(device_, kSetDepthStencilSurface, depth_);
++        Raw(device_, kSetViewport, static_cast<const D3DVIEWPORT9*>(&viewport_));
++        Raw(device_, kSetScissorRect, static_cast<const RECT*>(&scissor_));
++        for (std::size_t i = 0; i < std::size(kQuadStates); ++i) {
++            WriteState(device_, kQuadStates[i].first, states_[i]);
++        }
++        for (DWORD stage = 0; stage < stages_; ++stage) {
++            Raw(device_, kSetTexture, stage, textures_[stage]);
++            for (std::size_t i = 0; i < std::size(kQuadSampler); ++i) {
++                Raw(device_, kSetSamplerState, stage, kQuadSampler[i],
++                    samplers_[stage][i]);
++            }
++            Release(textures_[stage]);
++        }
++        Raw(device_, kSetVertexShader, vertexShader_);
++        if (declaration_) Raw(device_, kSetVertexDeclaration, declaration_);
++        Raw(device_, kSetPixelShader, pixelShader_);
++        Raw(device_, kSetStreamSource, 0u, stream_, streamOffset_, streamStride_);
++        if (constants_) {
++            Raw(device_, kSetPixelShaderConstantF, 0u,
++                static_cast<const float*>(values_.data()), constants_);
++        }
++        Release(target_);
++        Release(depth_);
++        Release(vertexShader_);
++        Release(declaration_);
++        Release(pixelShader_);
++        Release(stream_);
++    }
++
++    Quads(const Quads&) = delete;
++    Quads& operator=(const Quads&) = delete;
++
++    bool Draw(IDirect3DSurface9* target, IDirect3DPixelShader9* shader,
++              std::span<IDirect3DBaseTexture9* const> textures,
++              std::span<const float> constants, D3DTEXTUREFILTERTYPE filter) {
++        D3DSURFACE_DESC description{};
++        if (!usable_ || !shader || textures.size() > stages_ ||
++            constants.size() > constants_ * 4u || !Describe(target, description)) {
++            return false;
++        }
++        Raw(device_, kSetRenderTarget, DWORD{0}, target);
++        const std::array<DWORD, std::size(kQuadSampler)> sampler{
++            static_cast<DWORD>(filter), static_cast<DWORD>(filter), D3DTEXF_NONE,
++            FALSE, D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP};
++        for (DWORD stage = 0; stage < textures.size(); ++stage) {
++            Raw(device_, kSetTexture, stage, textures[stage]);
++            for (std::size_t i = 0; i < std::size(kQuadSampler); ++i) {
++                Raw(device_, kSetSamplerState, stage, kQuadSampler[i], sampler[i]);
++            }
++        }
++        Raw(device_, kSetPixelShader, shader);
++        if (!constants.empty()) {
++            Raw(device_, kSetPixelShaderConstantF, 0u, constants.data(),
++                static_cast<UINT>(constants.size() / 4u));
++        }
++        const float right = static_cast<float>(description.Width) - 0.5f;
++        const float bottom = static_cast<float>(description.Height) - 0.5f;
++        const float vertices[4][6]{
++            {-0.5f, -0.5f, 0, 1, 0, 0}, {right, -0.5f, 0, 1, 1, 0},
++            {-0.5f, bottom, 0, 1, 0, 1}, {right, bottom, 0, 1, 1, 1}};
++        return SUCCEEDED(Raw(
++            device_, kDrawPrimitiveUp, D3DPT_TRIANGLESTRIP, 2u,
++            static_cast<const void*>(vertices),
++            static_cast<UINT>(sizeof(vertices[0]))));
++    }
++
++private:
++    static constexpr std::size_t kMaxStages = 3u;
++    static constexpr std::size_t kMaxConstants = 3u;
++
++    IDirect3DDevice9* device_;
++    DWORD stages_;
++    UINT constants_;
++    bool usable_{};
++    IDirect3DSurface9* target_{};
++    IDirect3DSurface9* depth_{};
++    D3DVIEWPORT9 viewport_{};
++    RECT scissor_{};
++    std::array<DWORD, std::size(kQuadStates)> states_{};
++    std::array<IDirect3DBaseTexture9*, kMaxStages> textures_{};
++    std::array<std::array<DWORD, std::size(kQuadSampler)>, kMaxStages> samplers_{};
++    IDirect3DVertexShader9* vertexShader_{};
++    IDirect3DVertexDeclaration9* declaration_{};
++    IDirect3DPixelShader9* pixelShader_{};
++    IDirect3DVertexBuffer9* stream_{};
++    UINT streamOffset_{};
++    UINT streamStride_{};
++    std::array<float, kMaxConstants * 4u> values_{};
++};
++
+ bool DrawQuad(IDirect3DDevice9* device, IDirect3DSurface9* target,
+               IDirect3DPixelShader9* shader,
+               std::span<IDirect3DBaseTexture9* const> textures,
+-              std::span<const float> constants,
+-              D3DTEXTUREFILTERTYPE filter = D3DTEXF_POINT) {
+-    D3DSURFACE_DESC description{};
+-    if (!shader || !Describe(target, description)) return false;
+-    UnbindLights(device);
+-    if (!g_objects.state) {
+-        if (FAILED(Raw(device, kCreateStateBlock, D3DSBT_ALL, &g_objects.state))) {
+-            g_objects.state = nullptr;
+-            return false;
+-        }
+-    } else if (FAILED(g_objects.state->Capture())) {
+-        return false;
+-    }
+-    IDirect3DSurface9* oldTarget{};
+-    IDirect3DSurface9* oldDepth{};
+-    Raw(device, kGetRenderTarget, DWORD{0}, &oldTarget);
+-    Raw(device, kGetDepthStencilSurface, &oldDepth);
+-
+-    Raw(device, kSetRenderTarget, DWORD{0}, target);
+-    Raw(device, kSetDepthStencilSurface, static_cast<IDirect3DSurface9*>(nullptr));
+-    constexpr std::pair<D3DRENDERSTATETYPE, DWORD> kStates[]{
+-        {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE},
+-        {D3DRS_ZENABLE, FALSE},          {D3DRS_STENCILENABLE, FALSE},
+-        {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_CULLMODE, D3DCULL_NONE},
+-        {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_FOGENABLE, FALSE},
+-        {D3DRS_SRGBWRITEENABLE, FALSE},  {D3DRS_CLIPPLANEENABLE, 0},
+-        {D3DRS_COLORWRITEENABLE, kAllChannels}};
+-    for (const auto& [state, value] : kStates) WriteState(device, state, value);
+-    for (DWORD i = 0; i < textures.size(); ++i) {
+-        Raw(device, kSetTexture, i, textures[i]);
+-        const std::pair<D3DSAMPLERSTATETYPE, DWORD> kSampler[]{
+-            {D3DSAMP_MINFILTER, filter}, {D3DSAMP_MAGFILTER, filter},
+-            {D3DSAMP_MIPFILTER, D3DTEXF_NONE},  {D3DSAMP_SRGBTEXTURE, FALSE},
+-            {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP},
+-            {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}};
+-        for (const auto& [state, value] : kSampler) {
+-            Raw(device, kSetSamplerState, i, state, value);
+-        }
+-    }
+-    Raw(device, kSetVertexShader, static_cast<IDirect3DVertexShader9*>(nullptr));
+-    Raw(device, kSetFvf, static_cast<DWORD>(D3DFVF_XYZRHW | D3DFVF_TEX1));
+-    Raw(device, kSetPixelShader, shader);
+-    if (!constants.empty()) {
+-        Raw(device, kSetPixelShaderConstantF, 0u, constants.data(),
+-            static_cast<UINT>(constants.size() / 4u));
+-    }
+-    const float right = static_cast<float>(description.Width) - 0.5f;
+-    const float bottom = static_cast<float>(description.Height) - 0.5f;
+-    const float vertices[4][6]{
+-        {-0.5f, -0.5f, 0, 1, 0, 0}, {right, -0.5f, 0, 1, 1, 0},
+-        {-0.5f, bottom, 0, 1, 0, 1}, {right, bottom, 0, 1, 1, 1}};
+-    const HRESULT result = Raw(
+-        device, kDrawPrimitiveUp, D3DPT_TRIANGLESTRIP, 2u,
+-        static_cast<const void*>(vertices), static_cast<UINT>(sizeof(vertices[0])));
+-
+-    Raw(device, kSetRenderTarget, DWORD{0}, oldTarget);
+-    Raw(device, kSetDepthStencilSurface, oldDepth);
+-    g_objects.state->Apply();
+-    Release(oldTarget);
+-    Release(oldDepth);
+-    return SUCCEEDED(result);
++              std::span<const float> constants) {
++    Quads quads(device, textures.size(), constants.size() / 4u);
++    return quads.Draw(target, shader, textures, constants, D3DTEXF_POINT);
+ }
+ 
+ // White can't be brighter than the peak.
+@@ -801,7 +964,7 @@ HRESULT STDMETHODCALLTYPE StretchRectHook(
+         IDirect3DSurface9* snapshot{};
+         if (source == g_snapshotOf) g_objects.snapshot->GetSurfaceLevel(0, &snapshot);
+         g_internal = true;
+-        UnbindLights(self);
++        Settle(self);
+         RestoreCoverageStates(self);
+         const bool begun = BeginHud(self, snapshot ? snapshot : source, destination);
+         g_internal = false;
+@@ -834,7 +997,7 @@ HRESULT STDMETHODCALLTYPE StretchRectHook(
+ 
+ HRESULT STDMETHODCALLTYPE SetRenderTargetHook(
+     IDirect3DDevice9* self, DWORD index, IDirect3DSurface9* surface) {
+-    if (self == g_device && !g_internal) UnbindLights(self);
++    if (self == g_device && !g_internal) Settle(self);
+     const HRESULT result = Raw(self, kSetRenderTarget, index, surface);
+     if (self == g_device && index == 0 && SUCCEEDED(result) && !g_internal) {
+         if (surface && surface == g_snapshotOf) g_snapshotOf = nullptr;
+@@ -849,7 +1012,7 @@ HRESULT STDMETHODCALLTYPE ClearHook(
+     // A cleared HUD surface hides the picture
+     if (g_targetIsHud && (flags & D3DCLEAR_TARGET)) {
+         color |= 0xFF000000u;
+-        UnbindLights(self);
++        Settle(self);
+         g_lightsLive = false;
+         g_hudDrawn = true; // so a movie drawn next goes over this
+     }
+@@ -862,15 +1025,43 @@ HRESULT STDMETHODCALLTYPE SetRenderStateHook(
+         tracked && !g_internal && self == g_device) {
+         *tracked = value;
+         g_coverageDirty = true;
++        const bool ourAlpha = state == D3DRS_SEPARATEALPHABLENDENABLE ||
++            state == D3DRS_SRCBLENDALPHA || state == D3DRS_DESTBLENDALPHA ||
++            state == D3DRS_BLENDOPALPHA;
++        if (g_sceneAlpha != SceneAlpha::Game && ourAlpha) return D3D_OK;
+         const bool colorOnly = state == D3DRS_ALPHABLENDENABLE ||
+             state == D3DRS_SRCBLEND || state == D3DRS_DESTBLEND ||
+             state == D3DRS_BLENDOP;
+         // The rest is ours until the HUD is done
+         if (g_coverageApplied && !colorOnly) return D3D_OK;
+     }
++    if (state == D3DRS_COLORWRITEENABLE1) g_lightsMask = kUnknownMask;
+     return Raw(self, kSetRenderState, state, value);
+ }
+ 
++HRESULT STDMETHODCALLTYPE SetPixelShaderHook(
++    IDirect3DDevice9* self, IDirect3DPixelShader9* shader) {
++    if (self != g_device || g_internal) return Raw(self, kSetPixelShader, shader);
++    if (g_standIn && shader == g_bound.shader) return D3D_OK;
++    IDirect3DPixelShader9* replaced = g_standIn ? g_bound.shader : nullptr;
++    const HRESULT result = Raw(self, kSetPixelShader, shader);
++    if (FAILED(result)) return result;
++    g_standIn = nullptr;
++    NoteShader(shader);
++    Release(replaced);
++    return result;
++}
++
++HRESULT STDMETHODCALLTYPE GetPixelShaderHook(
++    IDirect3DDevice9* self, IDirect3DPixelShader9** output) {
++    if (self != g_device || !g_standIn || !output) {
++        return Raw(self, kGetPixelShader, output);
++    }
++    *output = g_bound.shader;
++    g_bound.shader->AddRef();
++    return D3D_OK;
++}
++
+ HRESULT STDMETHODCALLTYPE CreatePixelShaderHook(
+     IDirect3DDevice9* self, const DWORD* function,
+     IDirect3DPixelShader9** output) {
+@@ -937,7 +1128,7 @@ template <typename Draw>
+ bool DrawPicture(IDirect3DDevice9* device, const Draw& draw, HRESULT& result) {
+     IDirect3DSurface9* hud{};
+     Raw(device, kGetRenderTarget, DWORD{0}, &hud);
+-    UnbindLights(device);
++    Settle(device);
+     RestoreCoverageStates(device);
+     bool ready = Fp16Texture(device, g_objects.picture, g_sceneWidth,
+                              g_sceneHeight) != nullptr;
+@@ -1006,26 +1197,28 @@ HRESULT DrawPicturePass(IDirect3DDevice9* device, const Draw& draw) {
+ 
+ // ---- Highlight boost (highlights.h) ----
+ 
+-highlights::Shader* BoundShader(IDirect3DDevice9* device,
+-                                IDirect3DPixelShader9*& bound) {
+-    Raw(device, kGetPixelShader, &bound);
+-    return bound ? highlights::Find(bound) : nullptr;
++// Null for a shader that plays no part.
++highlights::Shader* BoundRole(IDirect3DDevice9* device) {
++    IDirect3DPixelShader9* const shader = GameShader(device);
++    if (!g_bound.roleKnown) {
++        g_bound.role = shader ? highlights::Find(shader) : nullptr;
++        g_bound.roleKnown = true;
++    }
++    return g_bound.role;
+ }
+ 
+ // The game works out the sun's place on the screen for its sun shafts.
+ void ObserveSun(IDirect3DDevice9* device) {
+-    IDirect3DPixelShader9* bound{};
+-    const highlights::Shader* const known = BoundShader(device, bound);
++    const highlights::Shader* const known = BoundRole(device);
+     if (known && known->role == highlights::Role::SunMask) {
+         constexpr UINT kSunPosition = 2u;
+         std::array<float, 4> position{};
+         Raw(device, kGetPixelShaderConstantF, kSunPosition, position.data(), 1u);
+         highlights::SetSun(position[0], position[1]);
+     }
+-    Release(bound);
+ }
+ 
+-bool DrawInto(IDirect3DDevice9* device, IDirect3DTexture9* target,
++bool DrawInto(Quads& quads, IDirect3DTexture9* target,
+               IDirect3DPixelShader9* shader,
+               std::span<IDirect3DBaseTexture9* const> textures,
+               std::span<const float> constants,
+@@ -1033,7 +1226,7 @@ bool DrawInto(IDirect3DDevice9* device, IDirect3DTexture9* target,
+     if (!target) return false;
+     IDirect3DSurface9* surface{};
+     target->GetSurfaceLevel(0, &surface);
+-    const bool drawn = DrawQuad(device, surface, shader, textures, constants, filter);
++    const bool drawn = quads.Draw(surface, shader, textures, constants, filter);
+     Release(surface);
+     return drawn;
+ }
+@@ -1044,6 +1237,7 @@ bool MeasureBoost(IDirect3DDevice9* device, IDirect3DBaseTexture9* scene,
+                   float colorScale, const highlights::Boost& boost) {
+     // Each step averages everything the one before holds
+     constexpr std::pair<UINT, UINT> kSizes[]{{256u, 64u}, {16u, 4u}, {1u, 1u}};
++    Quads quads(device, 2u, 1u);
+     for (std::size_t i = 0; i < std::size(kSizes); ++i) {
+         const auto [width, height] = kSizes[i];
+         const float cell[]{1.0f / static_cast<float>(width),
+@@ -1053,12 +1247,12 @@ bool MeasureBoost(IDirect3DDevice9* device, IDirect3DBaseTexture9* scene,
+         bool drawn = false;
+         if (i == 0u) {
+             IDirect3DBaseTexture9* const sources[]{scene};
+-            drawn = DrawInto(device, target,
++            drawn = DrawInto(quads, target,
+                              Shader(device, g_objects.meterShader,
+                                     bytecode::kHighlightMeter), sources, cell);
+         } else {
+             IDirect3DBaseTexture9* const sources[]{g_objects.meter[i - 1u]};
+-            drawn = DrawInto(device, target,
++            drawn = DrawInto(quads, target,
+                              Shader(device, g_objects.averageShader,
+                                     bytecode::kHighlightAverage), sources, cell,
+                              D3DTEXF_LINEAR);
+@@ -1072,7 +1266,7 @@ bool MeasureBoost(IDirect3DDevice9* device, IDirect3DBaseTexture9* scene,
+                           first ? 1.0f : boost.release, 0};
+     IDirect3DBaseTexture9* const sources[]{g_objects.meter.back(),
+                                            g_objects.limits[1]};
+-    return DrawInto(device, Fp16Texture(device, g_objects.limits[0], 1u, 1u),
++    return DrawInto(quads, Fp16Texture(device, g_objects.limits[0], 1u, 1u),
+                     Shader(device, g_objects.limitsShader,
+                            bytecode::kHighlightLimits), sources, display);
+ }
+@@ -1177,9 +1371,11 @@ template <typename Draw>
+ HRESULT DrawBoosted(IDirect3DDevice9* device, const Draw& draw) {
+     using highlights::Role;
+     HRESULT result = D3D_OK;
+-    IDirect3DPixelShader9* bound{};
+-    highlights::Shader* const known = BoundShader(device, bound);
++    highlights::Shader* const known = BoundRole(device);
++    IDirect3DPixelShader9* bound = g_bound.shader;
+     if (known && known->role == Role::BloomComposite) {
++        Settle(device);
++        bound->AddRef();
+         g_internal = true;
+         const bool drawn = DrawBoostedComposite(device, bound, draw, result);
+         g_internal = false;
+@@ -1189,30 +1385,14 @@ HRESULT DrawBoosted(IDirect3DDevice9* device, const Draw& draw) {
+     }
+     IDirect3DPixelShader9* const marked =
+         known ? MarkedShader(device, bound, *known) : nullptr;
+-    if (marked) {
+-        Raw(device, kSetPixelShader, marked);
+-        result = draw();
+-        Raw(device, kSetPixelShader, bound);
+-    } else if (g_blend.enable) {
+-        // What is drawn over a mark fades it; light added to it, or clouds over
+-        // the sky, leave it. The game never blends with the scene's alpha.
+-        const bool covers = g_blend.destination == D3DBLEND_INVSRCALPHA &&
+-            !(known && known->role == Role::Sky && HasSkyTexture(device, *known));
+-        WriteState(device, D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
+-        WriteState(device, D3DRS_SRCBLENDALPHA, D3DBLEND_ZERO);
+-        WriteState(device, D3DRS_DESTBLENDALPHA,
+-                   covers ? D3DBLEND_INVSRCALPHA : D3DBLEND_ONE);
+-        WriteState(device, D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
+-        result = DrawPicturePass(device, draw);
+-        WriteState(device, D3DRS_SEPARATEALPHABLENDENABLE, g_blend.separate);
+-        WriteState(device, D3DRS_SRCBLENDALPHA, g_blend.sourceAlpha);
+-        WriteState(device, D3DRS_DESTBLENDALPHA, g_blend.destinationAlpha);
+-        WriteState(device, D3DRS_BLENDOPALPHA, g_blend.operationAlpha);
+-    } else {
+-        result = draw();
+-    }
+-    Release(bound);
+-    return result;
++    UseShader(device, marked);
++    if (marked || !g_blend.enable) return draw();
++    // What is drawn over a mark fades it; light added to it, or clouds over the
++    // sky, leave it. The game never blends with the scene's alpha.
++    const bool covers = g_blend.destination == D3DBLEND_INVSRCALPHA &&
++        !(known && known->role == Role::Sky && HasSkyTexture(device, *known));
++    UseSceneAlpha(device, covers ? SceneAlpha::Fades : SceneAlpha::Keeps);
++    return DrawPicturePass(device, draw);
+ }
+ 
+ template <typename Draw>
+@@ -1240,6 +1420,7 @@ __forceinline HRESULT DrawHook(IDirect3DDevice9* device, const Draw& draw) {
+     ApplyCoverageStates(device);
+     result = BindLights(device) ? DrawWithLights(device, draw) : draw();
+     if (!g_blend.enable && (g_blend.writeMask & 7u)) {
++        if (g_lightsBound) UseLightsMask(device, 0u);
+         g_internal = true;
+         Redraw(device, Shader(device, g_objects.oneShader, bytecode::kOne),
+                D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALPHA,
+@@ -1304,6 +1485,9 @@ void ForgetFrame() {
+     g_coverageApplied = false;
+     g_overlayRedirected = false;
+     g_boostDone = false;
++    g_bound = {};
++    g_standIn = nullptr;
++    g_sceneAlpha = SceneAlpha::Game;
+ }
+ 
+ } // namespace
+@@ -1391,7 +1575,9 @@ void Install(IDirect3DDevice9* device) {
+         {kDrawPrimitiveUp, reinterpret_cast<void*>(&DrawPrimitiveUpHook)},
+         {kDrawIndexedPrimitiveUp,
+          reinterpret_cast<void*>(&DrawIndexedPrimitiveUpHook)},
+-        {kCreatePixelShader, reinterpret_cast<void*>(&CreatePixelShaderHook)}};
++        {kCreatePixelShader, reinterpret_cast<void*>(&CreatePixelShaderHook)},
++        {kSetPixelShader, reinterpret_cast<void*>(&SetPixelShaderHook)},
++        {kGetPixelShader, reinterpret_cast<void*>(&GetPixelShaderHook)}};
+     for (const auto& [slot, hook] : hooks) {
+         const auto bytes = std::as_bytes(std::span(&hook, 1u));
+         if (!patch::memory::Write(
+@@ -1404,7 +1590,7 @@ void Install(IDirect3DDevice9* device) {
+ 
+ void BeforeOverlay(IDirect3DDevice9* device) {
+     if (!g_backBufferIsFp16 || device != g_device) return;
+-    UnbindLights(device);
++    Settle(device);
+     RestoreCoverageStates(device);
+     g_targetIsHud = false;
+     g_internal = true;
+@@ -1447,11 +1633,12 @@ void AfterOverlay(IDirect3DDevice9* device) {
+     highlights::BeginFrame(Levels(), g_status == Status::Hdr);
+     hud_lights::BeginFrame(Levels(), g_status == Status::Hdr);
+     ReadBlendStates(device);
++    g_bound.known = false; // the overlay puts states back past the hooks
+ }
+ 
+ void BeforeDeviceReset(IDirect3DDevice9* device) {
+     if (device != g_device) return;
+-    UnbindLights(device);
++    Settle(device);
+     ReleaseObjects();
+     ForgetFrame();
+     g_colorSpaceSet = false;
+diff --git a/src/d3d9/hdr/hud_lights.cpp b/src/d3d9/hdr/hud_lights.cpp
+index 1fed780..11a6ee9 100644
+--- a/src/d3d9/hdr/hud_lights.cpp
++++ b/src/d3d9/hdr/hud_lights.cpp
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <bit>
+ #include <cmath>
+ #include <mutex>
+ #include <optional>
+@@ -19,7 +20,11 @@ HudLight g_light{HudLight::None};
+ 
+ // The game may create shaders on another thread than the one that draws.
+ std::mutex g_mutex;
+-std::unordered_map<IDirect3DPixelShader9*, IDirect3DPixelShader9*> g_variants;
++struct Variants {
++    std::array<IDirect3DPixelShader9*, 2> shaders{}; // unlit, lit
++    std::array<bool, 2> known{};
++};
++std::unordered_map<IDirect3DPixelShader9*, Variants> g_variants;
+ std::atomic<ULONG> g_owned{};
+ 
+ // Call without the lock: a Release can come back to us through the device's.
+@@ -29,6 +34,10 @@ void Release(IDirect3DPixelShader9* variant) {
+     variant->Release();
+ }
+ 
++void Release(const Variants& variants) {
++    for (IDirect3DPixelShader9* const variant : variants.shaders) Release(variant);
++}
++
+ } // namespace
+ 
+ bool Shines(HudLight light) {
+@@ -39,7 +48,7 @@ void SetHudLight(HudLight light) { g_light = light; }
+ 
+ namespace hud_lights {
+ 
+-std::vector<DWORD> VariantBytecode(IDirect3DPixelShader9* shader) {
++std::vector<DWORD> VariantBytecode(IDirect3DPixelShader9* shader, bool lit) {
+     using namespace shaders;
+     std::optional<Code> code = shader ? Read(shader) : std::nullopt;
+     if (!code || code->tokens[0] != kPixelShader30 || code->temps >= kTempCount ||
+@@ -65,24 +74,36 @@ std::vector<DWORD> VariantBytecode(IDirect3DPixelShader9* shader) {
+         Instruction(kOpMul, 3u), Register(kTypeColorOut, 1u) | kMaskAll,
+         result | kSwizzleXyzw, Register(kTypeConst, kShareConstant) | kSwizzleXyzw,
+         kEnd});
++    if (!lit) {
++        // No share at all. A constant of the shader's own saves setting one.
++        const std::array<DWORD, 6> definition{
++            Instruction(kOpDef, 5u), Register(kTypeConst, kShareConstant) | kMaskAll,
++            0u, 0u, 0u, std::bit_cast<DWORD>(1.0f)};
++        code->tokens.insert(code->tokens.begin() + 1, definition.begin(),
++                            definition.end());
++    }
+     return std::move(code->tokens);
+ }
+ 
+-IDirect3DPixelShader9* Variant(IDirect3DPixelShader9* shader, bool& known) {
++IDirect3DPixelShader9* Variant(
++    IDirect3DPixelShader9* shader, bool lit, bool& known) {
+     const std::lock_guard lock(g_mutex);
+     const auto found = g_variants.find(shader);
+-    known = found != g_variants.end();
+-    return known ? found->second : nullptr;
++    known = found != g_variants.end() && found->second.known[lit];
++    return known ? found->second.shaders[lit] : nullptr;
+ }
+ 
+-void AddVariant(IDirect3DPixelShader9* shader, IDirect3DPixelShader9* variant) {
++void AddVariant(IDirect3DPixelShader9* shader, bool lit,
++                IDirect3DPixelShader9* variant) {
+     if (variant) ++g_owned;
+     const std::lock_guard lock(g_mutex);
+-    g_variants[shader] = variant;
++    Variants& variants = g_variants[shader];
++    variants.shaders[lit] = variant;
++    variants.known[lit] = true;
+ }
+ 
+ void OnShaderCreated(IDirect3DPixelShader9* shader) {
+-    IDirect3DPixelShader9* stale{};
++    Variants stale;
+     {
+         const std::lock_guard lock(g_mutex);
+         const auto old = g_variants.find(shader);
+@@ -96,12 +117,12 @@ void OnShaderCreated(IDirect3DPixelShader9* shader) {
+ ULONG OwnedReferences() { return g_owned; }
+ 
+ void ReleaseVariants() {
+-    std::unordered_map<IDirect3DPixelShader9*, IDirect3DPixelShader9*> all;
++    std::unordered_map<IDirect3DPixelShader9*, Variants> all;
+     {
+         const std::lock_guard lock(g_mutex);
+         all.swap(g_variants);
+     }
+-    for (const auto& [shader, variant] : all) Release(variant);
++    for (const auto& [shader, variants] : all) Release(variants);
+ }
+ 
+ void ForgetVariants() {
+diff --git a/src/d3d9/hdr/hud_lights.h b/src/d3d9/hdr/hud_lights.h
+index ba6db6f..a3ce7cb 100644
+--- a/src/d3d9/hdr/hud_lights.h
++++ b/src/d3d9/hdr/hud_lights.h
+@@ -35,10 +35,13 @@ namespace hud_lights {
+ constexpr UINT kShareConstant = 215u;
+ 
+ // Empty for a shader that can't have a variant.
+-std::vector<DWORD> VariantBytecode(IDirect3DPixelShader9* shader);
++// `lit`: it takes a share. Most draws don't, and need no constant set then.
++std::vector<DWORD> VariantBytecode(IDirect3DPixelShader9* shader, bool lit);
+ // Null without one: not asked for yet, or (`known`) impossible.
+-IDirect3DPixelShader9* Variant(IDirect3DPixelShader9* shader, bool& known);
+-void AddVariant(IDirect3DPixelShader9* shader, IDirect3DPixelShader9* variant);
++IDirect3DPixelShader9* Variant(
++    IDirect3DPixelShader9* shader, bool lit, bool& known);
++void AddVariant(IDirect3DPixelShader9* shader, bool lit,
++                IDirect3DPixelShader9* variant);
+ 
+ // A new shader may have the address of one that is gone.
+ void OnShaderCreated(IDirect3DPixelShader9* shader);

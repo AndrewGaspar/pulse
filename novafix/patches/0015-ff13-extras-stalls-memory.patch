@@ -1,0 +1,847 @@
+diff --git a/src/d3d9/hdr/hdr_pipeline.cpp b/src/d3d9/hdr/hdr_pipeline.cpp
+index 5940bf6..3823d67 100644
+--- a/src/d3d9/hdr/hdr_pipeline.cpp
++++ b/src/d3d9/hdr/hdr_pipeline.cpp
+@@ -29,6 +29,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <new>
+ #include <span>
+ #include <utility>
+ #include <vector>
+@@ -346,6 +347,7 @@ void ApplyCoverageStates(IDirect3DDevice9* device) {
+ void RestoreCoverageStates(IDirect3DDevice9* device) {
+     if (!g_coverageApplied) return;
+     g_coverageApplied = false;
++    g_coverageDirty = true; // to be applied anew, should the HUD go on
+     WriteState(device, D3DRS_SEPARATEALPHABLENDENABLE, g_blend.separate);
+     WriteState(device, D3DRS_SRCBLENDALPHA, g_blend.sourceAlpha);
+     WriteState(device, D3DRS_DESTBLENDALPHA, g_blend.destinationAlpha);
+@@ -490,21 +492,34 @@ bool BindLights(IDirect3DDevice9* device) {
+     return true;
+ }
+ 
++// Null if it can't be made, also for lack of memory: nothing may be thrown into
++// the game.
++template <typename Bytecode>
++IDirect3DPixelShader9* MakeShader(IDirect3DDevice9* device,
++                                  const Bytecode& bytecode, const char* problem) {
++    IDirect3DPixelShader9* shader{};
++    HRESULT result = E_OUTOFMEMORY;
++    try {
++        const std::vector<DWORD> code = bytecode();
++        result = code.empty()
++            ? E_NOTIMPL : Raw(device, kCreatePixelShader, code.data(), &shader);
++    } catch (const std::bad_alloc&) {
++    }
++    if (SUCCEEDED(result)) return shader;
++    LogWarning("HDR: %s: 0x%08lX", problem, static_cast<unsigned long>(result));
++    return nullptr;
++}
++
+ IDirect3DPixelShader9* LightsShader(IDirect3DDevice9* device, bool lit) {
+     IDirect3DPixelShader9* const shader = GameShader(device);
+     if (!shader || g_bound.variantsKnown[lit]) return g_bound.variants[lit];
+     bool known = false;
+     IDirect3DPixelShader9* variant = hud_lights::Variant(shader, lit, known);
+     if (!known) {
+-        const std::vector<DWORD> code = hud_lights::VariantBytecode(shader, lit);
+-        const HRESULT result = code.empty()
+-            ? E_NOTIMPL : Raw(device, kCreatePixelShader, code.data(), &variant);
+-        if (FAILED(result)) {
+-            variant = nullptr;
+-            LogWarning("HDR: a HUD shader can't carry extra light: 0x%08lX",
+-                       static_cast<unsigned long>(result));
+-        }
+-        hud_lights::AddVariant(shader, lit, variant);
++        variant = MakeShader(device, [&] {
++            return hud_lights::VariantBytecode(shader, lit);
++        }, "a HUD shader can't carry extra light");
++        if (!hud_lights::AddVariant(shader, lit, variant)) Release(variant);
+     }
+     g_bound.variants[lit] = variant;
+     g_bound.variantsKnown[lit] = true;
+@@ -1035,10 +1050,26 @@ HRESULT STDMETHODCALLTYPE SetRenderStateHook(
+         // The rest is ours until the HUD is done
+         if (g_coverageApplied && !colorOnly) return D3D_OK;
+     }
+-    if (state == D3DRS_COLORWRITEENABLE1) g_lightsMask = kUnknownMask;
++    if (state == D3DRS_COLORWRITEENABLE1 && g_lightsBound && !g_internal &&
++        self == g_device) {
++        g_beforeLights.writeMask = value; // for when our target is gone again
++        return D3D_OK;
++    }
+     return Raw(self, kSetRenderState, state, value);
+ }
+ 
++constexpr float kNoCutOff = -1.0f; // without an alpha test
++
++bool MakeMarked(IDirect3DDevice9* device, IDirect3DPixelShader9* shader,
++                highlights::Shader& known, float cutOff) {
++    IDirect3DPixelShader9* marked = MakeShader(device, [&] {
++        return highlights::MarkedBytecode(shader, known, cutOff);
++    }, "a material can't be marked");
++    if (highlights::AddMarked(shader, known, cutOff, marked)) return true;
++    Release(marked);
++    return false;
++}
++
+ HRESULT STDMETHODCALLTYPE SetPixelShaderHook(
+     IDirect3DDevice9* self, IDirect3DPixelShader9* shader) {
+     if (self != g_device || g_internal) return Raw(self, kSetPixelShader, shader);
+@@ -1062,28 +1093,49 @@ HRESULT STDMETHODCALLTYPE GetPixelShaderHook(
+     return D3D_OK;
+ }
+ 
++// Makes the marked version along with the shader, so that it is compiled by the
++// time the shader is drawn with.
++void NoteCreated(IDirect3DDevice9* device, IDirect3DPixelShader9* shader,
++                 const DWORD* bytecode) {
++    using highlights::Role;
++    try {
++        highlights::Shader known = highlights::Classify(bytecode);
++        const Role role = known.role;
++        highlights::OnShaderCreated(shader, std::move(known));
++        if (g_status == Status::SdrFallback || !highlights::Marks(role, Levels())) {
++            return;
++        }
++    } catch (const std::bad_alloc&) {
++        return;
++    }
++    // The game doesn't have it yet, so no draw can be looking at this entry
++    if (highlights::Shader* const known = highlights::Find(shader)) {
++        (void)MakeMarked(device, shader, *known, kNoCutOff);
++    }
++}
++
+ HRESULT STDMETHODCALLTYPE CreatePixelShaderHook(
+     IDirect3DDevice9* self, const DWORD* function,
+     IDirect3DPixelShader9** output) {
+     if (self != g_device) {
+         return Raw(self, kCreatePixelShader, function, output);
+     }
+-    const std::vector<DWORD> replacement = shaders::Replacement(function);
+     HRESULT result = E_FAIL;
+-    if (!replacement.empty()) {
+-        result = Raw(self, kCreatePixelShader, replacement.data(), output);
+-        if (FAILED(result)) {
+-            LogWarning("HDR: adjusted shader rejected: 0x%08lX",
+-                       static_cast<unsigned long>(result));
++    try {
++        const std::vector<DWORD> replacement = shaders::Replacement(function);
++        if (!replacement.empty()) {
++            result = Raw(self, kCreatePixelShader, replacement.data(), output);
++            if (FAILED(result)) {
++                LogWarning("HDR: adjusted shader rejected: 0x%08lX",
++                           static_cast<unsigned long>(result));
++            }
+         }
++    } catch (const std::bad_alloc&) {
+     }
+     if (FAILED(result)) {
+         result = Raw(self, kCreatePixelShader, function, output);
+     }
+-    if (SUCCEEDED(result) && output) {
+-        highlights::OnShaderCreated(*output, function);
+-        hud_lights::OnShaderCreated(*output);
+-    }
++    if (SUCCEEDED(result) && output) NoteCreated(self, *output, function);
+     return result;
+ }
+ 
+@@ -1338,7 +1390,7 @@ IDirect3DPixelShader9* MarkedShader(IDirect3DDevice9* device,
+                                     highlights::Shader& known) {
+     using highlights::Role;
+     if (!highlights::Marks(known.role) || g_blend.enable) return nullptr;
+-    float cutOff = -1.0f;
++    float cutOff = kNoCutOff;
+     if (known.role != Role::GroundShadow &&
+         ReadState(device, D3DRS_ALPHATESTENABLE)) {
+         const DWORD test = ReadState(device, D3DRS_ALPHAFUNC);
+@@ -1349,21 +1401,12 @@ IDirect3DPixelShader9* MarkedShader(IDirect3DDevice9* device,
+     }
+     if (known.role == Role::Sky && !HasSkyTexture(device, known)) return nullptr;
+     for (const highlights::Shader::Marked& marked : known.marked) {
+-        if (marked.cutOff == cutOff) return marked.shader;
+-    }
+-    IDirect3DPixelShader9* shader{};
+-    const std::vector<DWORD> code =
+-        highlights::MarkedBytecode(bound, known, cutOff);
+-    if (!code.empty()) {
+-        const HRESULT result = Raw(device, kCreatePixelShader, code.data(), &shader);
+-        if (FAILED(result)) {
+-            LogWarning("HDR: marking shader rejected: 0x%08lX",
+-                       static_cast<unsigned long>(result));
+-            shader = nullptr;
++        if (marked.cutOff == cutOff) {
++            return highlights::Compiled(marked) ? marked.shader : nullptr;
+         }
+     }
+-    highlights::AddMarked(known, cutOff, shader);
+-    return shader;
++    if (highlights::TakesMore(known)) (void)MakeMarked(device, bound, known, cutOff);
++    return nullptr; // it still has to be compiled
+ }
+ 
+ // Any draw into the FP16 scene while a boost is on.
+@@ -1418,6 +1461,10 @@ __forceinline HRESULT DrawHook(IDirect3DDevice9* device, const Draw& draw) {
+ 
+     g_hudDrawn = true;
+     ApplyCoverageStates(device);
++    if (hud_lights::AnyShines()) {
++        // Compiled long before something shines
++        for (const bool lit : {false, true}) (void)LightsShader(device, lit);
++    }
+     result = BindLights(device) ? DrawWithLights(device, draw) : draw();
+     if (!g_blend.enable && (g_blend.writeMask & 7u)) {
+         if (g_lightsBound) UseLightsMask(device, 0u);
+@@ -1634,6 +1681,9 @@ void AfterOverlay(IDirect3DDevice9* device) {
+     hud_lights::BeginFrame(Levels(), g_status == Status::Hdr);
+     ReadBlendStates(device);
+     g_bound.known = false; // the overlay puts states back past the hooks
++    IDirect3DPixelShader9* const bound = GameShader(device);
++    highlights::DropUnused(bound, &hud_lights::Holds);
++    hud_lights::DropUnused(bound, &highlights::Holds);
+ }
+ 
+ void BeforeDeviceReset(IDirect3DDevice9* device) {
+diff --git a/src/d3d9/hdr/highlights.cpp b/src/d3d9/hdr/highlights.cpp
+index a83f9d1..8e872ef 100644
+--- a/src/d3d9/hdr/highlights.cpp
++++ b/src/d3d9/hdr/highlights.cpp
+@@ -11,6 +11,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <mutex>
++#include <new>
+ #include <optional>
+ #include <string_view>
+ #include <unordered_map>
+@@ -59,6 +60,8 @@ void ForEachConstant(const DWORD* bytecode, std::size_t length, const Visit& vis
+     }
+ }
+ 
++} // namespace
++
+ Shader Classify(const DWORD* bytecode) {
+     Shader known;
+     if (!bytecode || bytecode[0] != kPixelShader30) return known;
+@@ -94,19 +97,27 @@ Shader Classify(const DWORD* bytecode) {
+     return known;
+ }
+ 
++namespace {
++
+ // The game may create shaders on another thread than the one that draws.
+ std::mutex g_mutex;
+ std::unordered_map<IDirect3DPixelShader9*, Shader> g_shaders;
+ 
+ std::atomic<ULONG> g_owned{};
+ 
++// The shaders held on to, for DropUnused to go through
++std::vector<IDirect3DPixelShader9*> g_held;
++std::size_t g_nextHeld{};
++
+ // Call without the lock: a Release can come back to us through the device's.
+-void Release(const std::vector<Shader::Marked>& marked) {
+-    for (const auto& [cutOff, shader] : marked) {
+-        if (!shader) continue;
++void Release(IDirect3DPixelShader9* shader, Shader& known) {
++    for (const Shader::Marked& marked : known.marked) {
++        if (!marked.shader) continue;
+         --g_owned;
+-        shader->Release();
++        marked.shader->Release();
+     }
++    --g_owned;
++    shader->Release();
+ }
+ 
+ // ---- Marks ----
+@@ -214,20 +225,12 @@ constexpr float kLimitFade = 0.25f; // seconds
+ 
+ } // namespace
+ 
+-void OnShaderCreated(IDirect3DPixelShader9* shader, const DWORD* bytecode) {
++void OnShaderCreated(IDirect3DPixelShader9* shader, Shader known) {
+     if (!shader) return;
+-    Shader known = Classify(bytecode);
+-    std::vector<Shader::Marked> stale;
+-    {
+-        const std::lock_guard lock(g_mutex);
+-        // A new shader can have the address of one that is gone
+-        if (const auto old = g_shaders.find(shader); old != g_shaders.end()) {
+-            stale = std::move(old->second.marked);
+-            g_shaders.erase(old);
+-        }
+-        if (known.role != Role::None) g_shaders.emplace(shader, std::move(known));
+-    }
+-    Release(stale);
++    const std::lock_guard lock(g_mutex);
++    // A new shader can have the address of one that is gone, if it wasn't held
++    g_shaders.erase(shader);
++    if (known.role != Role::None) g_shaders.emplace(shader, std::move(known));
+ }
+ 
+ Shader* Find(IDirect3DPixelShader9* shader) {
+@@ -291,28 +294,96 @@ std::vector<DWORD> MarkedBytecode(
+     return std::move(code->tokens);
+ }
+ 
+-void AddMarked(Shader& known, float cutOff, IDirect3DPixelShader9* shader) {
+-    known.marked.push_back({cutOff, shader});
+-    if (shader) ++g_owned;
++bool Compiled(const Shader::Marked& marked) {
++    constexpr std::chrono::milliseconds kCompileTime{1000};
++    return g_state.time - marked.made >= kCompileTime;
++}
++
++bool TakesMore(const Shader& known) {
++    constexpr std::size_t kMost = 16u; // the game fades few things by alpha test
++    return known.marked.size() < kMost;
++}
++
++bool AddMarked(IDirect3DPixelShader9* shader, Shader& known, float cutOff,
++               IDirect3DPixelShader9* marked) {
++    // All of it under the lock: DropUnused may see the shader from then on
++    const std::lock_guard lock(g_mutex);
++    const bool first = known.marked.empty();
++    try {
++        known.marked.reserve(known.marked.size() + 1u);
++        if (first) g_held.push_back(shader);
++    } catch (const std::bad_alloc&) {
++        return false;
++    }
++    if (first) {
++        ++g_owned;
++        shader->AddRef();
++    }
++    known.marked.push_back({cutOff, marked, std::chrono::steady_clock::now()});
++    if (marked) ++g_owned;
++    return true;
++}
++
++bool Holds(IDirect3DPixelShader9* shader) {
++    const std::lock_guard lock(g_mutex);
++    const auto known = g_shaders.find(shader);
++    return known != g_shaders.end() && !known->second.marked.empty();
++}
++
++void DropUnused(IDirect3DPixelShader9* bound,
++                bool (*others)(IDirect3DPixelShader9*)) {
++    std::size_t each{};
++    {
++        const std::lock_guard lock(g_mutex);
++        each = 1u + g_held.size() / 64u; // all of them within some 64 frames
++    }
++    for (std::size_t i = 0; i < each; ++i) {
++        IDirect3DPixelShader9* shader{};
++        {
++            const std::lock_guard lock(g_mutex);
++            if (g_held.empty()) return;
++            g_nextHeld = (g_nextHeld + 1u) % g_held.size();
++            shader = g_held[g_nextHeld];
++        }
++        // Only this thread lets go of any, so it is still there
++        shader->AddRef();
++        const ULONG references = shader->Release();
++        if (shader == bound || references > (others(shader) ? 2u : 1u)) continue;
++        Shader known;
++        {
++            const std::lock_guard lock(g_mutex);
++            g_held[g_nextHeld] = g_held.back();
++            g_held.pop_back();
++            const auto entry = g_shaders.find(shader);
++            known = std::move(entry->second);
++            g_shaders.erase(entry);
++        }
++        Release(shader, known);
++    }
+ }
+ 
+ ULONG OwnedReferences() { return g_owned; }
+ 
+ void ReleaseMarked() {
+-    std::vector<Shader::Marked> all;
+-    {
+-        const std::lock_guard lock(g_mutex);
+-        for (auto& [shader, known] : g_shaders) {
+-            all.insert(all.end(), known.marked.begin(), known.marked.end());
+-            known.marked.clear();
++    for (;;) {
++        IDirect3DPixelShader9* shader{};
++        Shader known;
++        {
++            const std::lock_guard lock(g_mutex);
++            if (g_held.empty()) return;
++            shader = g_held.back();
++            g_held.pop_back();
++            // What it is stays known, for as long as the game has it
++            known.marked.swap(g_shaders.at(shader).marked);
+         }
++        Release(shader, known);
+     }
+-    Release(all);
+ }
+ 
+ void ForgetShaders() {
+     const std::lock_guard lock(g_mutex);
+     g_shaders.clear();
++    g_held.clear();
+     g_owned = 0;
+ }
+ 
+@@ -346,6 +417,13 @@ bool Marks(Role role) {
+            role == Role::GroundShadow;
+ }
+ 
++bool Marks(Role role, const settings::GraphicsSettings& settings) {
++    const bool sparkle = settings.hdrCrystalSparkle > 0.0f;
++    const bool sky = settings.hdrSkyAndSun > 0.0f;
++    return (role == Role::Sparkle && sparkle) || (role == Role::Sky && sky) ||
++           (role == Role::GroundShadow && (sparkle || sky));
++}
++
+ void SetSun(float x, float y) {
+     g_state.sunX = x;
+     g_state.sunY = y;
+diff --git a/src/d3d9/hdr/highlights.h b/src/d3d9/hdr/highlights.h
+index 8026175..145dd12 100644
+--- a/src/d3d9/hdr/highlights.h
++++ b/src/d3d9/hdr/highlights.h
+@@ -4,6 +4,7 @@
+ 
+ #include <d3d9.h>
+ 
++#include <chrono>
+ #include <vector>
+ 
+ // Highlight boost for XIII: an artistic addition on top of HDR, off by default.
+@@ -39,12 +40,16 @@ struct Shader {
+     struct Marked {
+         float cutOff; // alpha test: least alpha that passes; negative without
+         IDirect3DPixelShader9* shader; // null when it could not be made
++        std::chrono::steady_clock::time_point made;
+     };
+     std::vector<Marked> marked;
+ };
+ 
+-// Every pixel shader, right after its creation, with the game's own bytecode.
+-void OnShaderCreated(IDirect3DPixelShader9* shader, const DWORD* bytecode);
++// What a shader is, from the game's own bytecode.
++Shader Classify(const DWORD* bytecode);
++// Every pixel shader, right after its creation. One with marked versions is held
++// on to until DropUnused, so its address can't come to stand for another.
++void OnShaderCreated(IDirect3DPixelShader9* shader, Shader known);
+ // Null for shaders that play no part.
+ Shader* Find(IDirect3DPixelShader9* shader);
+ 
+@@ -52,8 +57,19 @@ Shader* Find(IDirect3DPixelShader9* shader);
+ std::vector<DWORD> MarkedBytecode(
+     IDirect3DPixelShader9* shader, const Shader& known, float cutOff);
+ 
+-// Keeps a shader made from that, or null so that it is not tried again.
+-void AddMarked(Shader& known, float cutOff, IDirect3DPixelShader9* shader);
++// A driver takes a while to compile a shader, and a draw that comes before it is
++// done waits. A whole area coming into view would freeze the game for seconds.
++bool Compiled(const Shader::Marked& marked);
++bool TakesMore(const Shader& known); // versions for other cut-offs
++// Keeps a version made from that, or null so that it is not tried again. False
++// when no memory is left.
++bool AddMarked(IDirect3DPixelShader9* shader, Shader& known, float cutOff,
++               IDirect3DPixelShader9* marked);
++bool Holds(IDirect3DPixelShader9* shader);
++// Looks at a few shaders each time, and lets go of those the game has freed.
++// `others`: whether someone else of ours holds it too. Not the `bound` one.
++void DropUnused(IDirect3DPixelShader9* bound,
++                bool (*others)(IDirect3DPixelShader9*));
+ ULONG OwnedReferences();
+ void ReleaseMarked();
+ // The device is gone, and every shader with it.
+@@ -63,6 +79,7 @@ void ForgetShaders();
+ void BeginFrame(const settings::GraphicsSettings& settings, bool hdrRunning);
+ bool Active();
+ bool Marks(Role role); // materials of this kind are marked in this frame
++bool Marks(Role role, const settings::GraphicsSettings& settings);
+ 
+ void SetSun(float x, float y); // in uv, when the game has one on screen
+ 
+diff --git a/src/d3d9/hdr/hud_lights.cpp b/src/d3d9/hdr/hud_lights.cpp
+index 11a6ee9..82f89b8 100644
+--- a/src/d3d9/hdr/hud_lights.cpp
++++ b/src/d3d9/hdr/hud_lights.cpp
+@@ -8,6 +8,7 @@
+ #include <bit>
+ #include <cmath>
+ #include <mutex>
++#include <new>
+ #include <optional>
+ #include <unordered_map>
+ #include <utility>
+@@ -25,17 +26,19 @@ struct Variants {
+     std::array<bool, 2> known{};
+ };
+ std::unordered_map<IDirect3DPixelShader9*, Variants> g_variants;
++std::vector<IDirect3DPixelShader9*> g_held; // its keys, for DropUnused
++std::size_t g_nextHeld{};
+ std::atomic<ULONG> g_owned{};
+ 
+ // Call without the lock: a Release can come back to us through the device's.
+-void Release(IDirect3DPixelShader9* variant) {
+-    if (!variant) return;
++void Release(IDirect3DPixelShader9* shader, const Variants& variants) {
++    for (IDirect3DPixelShader9* const variant : variants.shaders) {
++        if (!variant) continue;
++        --g_owned;
++        variant->Release();
++    }
+     --g_owned;
+-    variant->Release();
+-}
+-
+-void Release(const Variants& variants) {
+-    for (IDirect3DPixelShader9* const variant : variants.shaders) Release(variant);
++    shader->Release();
+ }
+ 
+ } // namespace
+@@ -93,25 +96,61 @@ IDirect3DPixelShader9* Variant(
+     return known ? found->second.shaders[lit] : nullptr;
+ }
+ 
+-void AddVariant(IDirect3DPixelShader9* shader, bool lit,
++bool AddVariant(IDirect3DPixelShader9* shader, bool lit,
+                 IDirect3DPixelShader9* variant) {
+-    if (variant) ++g_owned;
+     const std::lock_guard lock(g_mutex);
+-    Variants& variants = g_variants[shader];
+-    variants.shaders[lit] = variant;
+-    variants.known[lit] = true;
++    auto entry = g_variants.find(shader);
++    if (entry == g_variants.end()) {
++        try {
++            g_held.reserve(g_held.size() + 1u);
++            entry = g_variants.try_emplace(shader).first;
++        } catch (const std::bad_alloc&) {
++            return false;
++        }
++        g_held.push_back(shader);
++        ++g_owned;
++        shader->AddRef();
++    }
++    entry->second.shaders[lit] = variant;
++    entry->second.known[lit] = true;
++    if (variant) ++g_owned;
++    return true;
+ }
+ 
+-void OnShaderCreated(IDirect3DPixelShader9* shader) {
+-    Variants stale;
++bool Holds(IDirect3DPixelShader9* shader) {
++    const std::lock_guard lock(g_mutex);
++    return g_variants.contains(shader);
++}
++
++void DropUnused(IDirect3DPixelShader9* bound,
++                bool (*others)(IDirect3DPixelShader9*)) {
++    std::size_t each{};
+     {
+         const std::lock_guard lock(g_mutex);
+-        const auto old = g_variants.find(shader);
+-        if (old == g_variants.end()) return;
+-        stale = old->second;
+-        g_variants.erase(old);
++        each = 1u + g_held.size() / 64u;
++    }
++    for (std::size_t i = 0; i < each; ++i) {
++        IDirect3DPixelShader9* shader{};
++        {
++            const std::lock_guard lock(g_mutex);
++            if (g_held.empty()) return;
++            g_nextHeld = (g_nextHeld + 1u) % g_held.size();
++            shader = g_held[g_nextHeld];
++        }
++        shader->AddRef();
++        const ULONG references = shader->Release();
++        if (shader == bound || references > (others(shader) ? 2u : 1u)) continue;
++        Variants variants;
++        {
++            const std::lock_guard lock(g_mutex);
++            g_held[g_nextHeld] = g_held.back();
++            g_held.pop_back();
++            const auto entry = g_variants.find(shader);
++            variants = entry->second;
++            g_variants.erase(entry);
++        }
++        Release(shader, variants);
+     }
+-    Release(stale);
+ }
+ 
+ ULONG OwnedReferences() { return g_owned; }
+@@ -121,13 +160,15 @@ void ReleaseVariants() {
+     {
+         const std::lock_guard lock(g_mutex);
+         all.swap(g_variants);
++        g_held.clear();
+     }
+-    for (const auto& [shader, variants] : all) Release(variants);
++    for (const auto& [shader, variants] : all) Release(shader, variants);
+ }
+ 
+ void ForgetVariants() {
+     const std::lock_guard lock(g_mutex);
+     g_variants.clear();
++    g_held.clear();
+     g_owned = 0;
+ }
+ 
+@@ -144,6 +185,8 @@ void BeginFrame(const settings::GraphicsSettings& settings, bool hdrRunning) {
+     g_light = HudLight::None;
+ }
+ 
++bool AnyShines() { return Shines(HudLight::Star) || Shines(HudLight::Accent); }
++
+ float CurrentShare() { return g_shares[static_cast<std::size_t>(g_light)]; }
+ 
+ } // namespace hud_lights
+diff --git a/src/d3d9/hdr/hud_lights.h b/src/d3d9/hdr/hud_lights.h
+index a3ce7cb..856e6b9 100644
+--- a/src/d3d9/hdr/hud_lights.h
++++ b/src/d3d9/hdr/hud_lights.h
+@@ -40,11 +40,13 @@ std::vector<DWORD> VariantBytecode(IDirect3DPixelShader9* shader, bool lit);
+ // Null without one: not asked for yet, or (`known`) impossible.
+ IDirect3DPixelShader9* Variant(
+     IDirect3DPixelShader9* shader, bool lit, bool& known);
+-void AddVariant(IDirect3DPixelShader9* shader, bool lit,
++// Holds on to `shader` from its first variant until DropUnused, so its address
++// can't come to stand for another. False when no memory is left.
++bool AddVariant(IDirect3DPixelShader9* shader, bool lit,
+                 IDirect3DPixelShader9* variant);
+-
+-// A new shader may have the address of one that is gone.
+-void OnShaderCreated(IDirect3DPixelShader9* shader);
++bool Holds(IDirect3DPixelShader9* shader);
++void DropUnused(IDirect3DPixelShader9* bound, // as in highlights.h
++                bool (*others)(IDirect3DPixelShader9*));
+ ULONG OwnedReferences();
+ void ReleaseVariants();
+ void ForgetVariants(); // the device took them along
+@@ -52,6 +54,7 @@ void ForgetVariants(); // the device took them along
+ // `settings` with the whites already kept within the peak.
+ void BeginFrame(const settings::GraphicsSettings& settings, bool hdrRunning);
+ float CurrentShare();
++bool AnyShines(); // some part may in this frame
+ 
+ } // namespace hud_lights
+ } // namespace novafix::d3d9::hdr
+diff --git a/src/pulse/quiver_link.cpp b/src/pulse/quiver_link.cpp
+index c38d5e8..6fc9f56 100644
+--- a/src/pulse/quiver_link.cpp
++++ b/src/pulse/quiver_link.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <windows.h>
+ 
++#include <new>
+ #include <string>
+ #include <string_view>
+ #include <utility>
+@@ -29,13 +30,18 @@ quiver_mod* g_quiver{};
+ 
+ // On the SDK's thread. Quiver sends only the settings declared live below.
+ int OnValues(void*, const quiver_value* values, int count) {
+-    for (int i = 0; i < count; ++i) {
+-        const char* const text = values[i].text ? values[i].text : "";
+-        if (Set(values[i].id, text) == Outcome::Invalid) {
+-            quiver_reject(g_quiver, values[i].id, "Not a value this setting can have.");
++    try {
++        for (int i = 0; i < count; ++i) {
++            const char* const text = values[i].text ? values[i].text : "";
++            if (Set(values[i].id, text) == Outcome::Invalid) {
++                quiver_reject(g_quiver, values[i].id,
++                              "Not a value this setting can have.");
++            }
+         }
++        Publish();
++    } catch (const std::bad_alloc&) {
++        // As below
+     }
+-    Publish();
+     return 0;
+ }
+ 
+@@ -61,11 +67,16 @@ DWORD WINAPI Run(void*) {
+         [](void*, const char* id) { quiver_handle_option(g_quiver, id); },
+         nullptr);
+     for (bool connected = false;;) {
+-        Reread();
+-        const bool before = std::exchange(connected, quiver_connected(g_quiver) != 0);
+-        if (connected && !before) TakeSnapshot();
+-        for (std::string id, text; TakeSaved(id, text);) {
+-            quiver_changed(g_quiver, id.c_str(), text.c_str(), 1);
++        try {
++            Reread();
++            const bool before =
++                std::exchange(connected, quiver_connected(g_quiver) != 0);
++            if (connected && !before) TakeSnapshot();
++            for (std::string id, text; TakeSaved(id, text);) {
++                quiver_changed(g_quiver, id.c_str(), text.c_str(), 1);
++            }
++        } catch (const std::bad_alloc&) {
++            // The game is short of memory, which is no reason to end it
+         }
+         Sleep(kPollMilliseconds);
+     }
+diff --git a/src/pulse/settings.cpp b/src/pulse/settings.cpp
+index 81c3588..b805092 100644
+--- a/src/pulse/settings.cpp
++++ b/src/pulse/settings.cpp
+@@ -211,6 +211,17 @@ std::string g_appliedText;
+ Values g_fileValues;
+ std::atomic<void (*)(const Settings&)> g_listener{};
+ 
++class Exclusive {
++public:
++    explicit Exclusive(SRWLOCK& lock) : lock_(lock) { AcquireSRWLockExclusive(&lock_); }
++    ~Exclusive() { ReleaseSRWLockExclusive(&lock_); }
++    Exclusive(const Exclusive&) = delete;
++    Exclusive& operator=(const Exclusive&) = delete;
++
++private:
++    SRWLOCK& lock_;
++};
++
+ std::wstring PathNextToThisModule() {
+     HMODULE module{};
+     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+@@ -228,21 +239,21 @@ std::wstring PathNextToThisModule() {
+ }
+ 
+ // Opened by name each time and never kept open: Quiver replaces the file by
+-// renaming a new one over it
+-std::optional<std::string> ReadText(const std::wstring& path) {
++// renaming a new one over it. The text is only good until the next call, which
++// g_fileLock or g_once must keep off: this runs four times a second for as long as
++// the game does, so it takes no memory each time.
++std::optional<std::string_view> ReadText(const std::wstring& path) {
++    static char text[64u * 1024u];
+     const HANDLE file = CreateFileW(
+         path.c_str(), GENERIC_READ,
+         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+     if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+-    std::string text(64u * 1024u, '\0');
+     DWORD read{};
+-    const BOOL ok = ReadFile(file, text.data(), static_cast<DWORD>(text.size()),
+-                             &read, nullptr);
++    const BOOL ok = ReadFile(file, &text[0], sizeof(text), &read, nullptr);
+     CloseHandle(file);
+     if (!ok) return std::nullopt;
+-    text.resize(read);
+-    return text;
++    return std::string_view(&text[0], read);
+ }
+ 
+ bool WriteText(const std::wstring& path, const std::string& text) {
+@@ -298,17 +309,17 @@ Values Parse(std::string_view text) {
+ }
+ 
+ bool ReadChanges() {
+-    auto text = ReadText(g_path);
++    const auto text = ReadText(g_path);
+     if (!text) return false;
+     const bool settled = *text == g_lastText;
+-    g_lastText = std::move(*text);
++    if (!settled) g_lastText = *text;
+     if (!settled || g_lastText == g_appliedText) return false;
+     g_appliedText = g_lastText;
+     return true;
+ }
+ 
+ bool SaveToFile(std::string_view id, std::string_view value) {
+-    auto text = ReadText(g_path);
++    const auto text = ReadText(g_path);
+     if (!text) return false;
+     std::string_view old;
+     ForEachValue(*text, [&](const std::string& found, std::string_view part) {
+@@ -316,7 +327,7 @@ bool SaveToFile(std::string_view id, std::string_view value) {
+     });
+     // Every key is in the file we ship. One a person took out stays out
+     if (!old.data()) return false;
+-    std::string changed = *text;
++    std::string changed(*text);
+     changed.replace(static_cast<std::size_t>(old.data() - text->data()),
+                     old.size(), value);
+     if (changed != *text && !WriteText(g_path, changed)) return false;
+@@ -400,53 +411,50 @@ void OnChange(void (*listener)(const Settings&)) {
+ 
+ void Reread() {
+     if (!Managed()) return;
+-    AcquireSRWLockExclusive(&g_fileLock);
+-    if (ReadChanges()) {
+-        Values values = Parse(g_appliedText);
+-        for (const auto& [id, value] : values) {
+-            // Only what changed in the file, so it can't undo a newer value
+-            // that came another way
+-            const auto before = g_fileValues.find(id);
+-            if (before == g_fileValues.end() || before->second != value) {
+-                (void)Set(id, value);
++    {
++        const Exclusive lock(g_fileLock);
++        if (ReadChanges()) {
++            Values values = Parse(g_appliedText);
++            for (const auto& [id, value] : values) {
++                // Only what changed in the file, so it can't undo a newer
++                // value that came another way
++                const auto before = g_fileValues.find(id);
++                if (before == g_fileValues.end() || before->second != value) {
++                    (void)Set(id, value);
++                }
+             }
++            g_fileValues = std::move(values);
+         }
+-        g_fileValues = std::move(values);
+     }
+-    ReleaseSRWLockExclusive(&g_fileLock);
+     Publish();
+ }
+ 
+ bool Save(std::string_view id, std::string_view text) {
+     if (!Managed() || Set(id, text) != Outcome::Applied) return false;
+     Publish();
+-    AcquireSRWLockExclusive(&g_fileLock);
+-    const bool saved = SaveToFile(id, Trim(text));
+-    ReleaseSRWLockExclusive(&g_fileLock);
+-    return saved;
++    const Exclusive lock(g_fileLock);
++    return SaveToFile(id, Trim(text));
+ }
+ 
+ void ResetCompare() {
+     if (!Managed()) return;
+-    AcquireSRWLockExclusive(&g_fileLock);
++    const Exclusive lock(g_fileLock);
+     for (const auto& [id, value] : g_fileValues) {
+         if (Same(id, kCompareId) && !Same(value, "Off")) {
+             (void)SaveToFile(kCompareId, "Off");
+             break;
+         }
+     }
+-    ReleaseSRWLockExclusive(&g_fileLock);
+ }
+ 
+ bool TakeSaved(std::string& id, std::string& text) {
+-    AcquireSRWLockExclusive(&g_fileLock);
++    const Exclusive lock(g_fileLock);
+     const bool any = !g_saved.empty();
+     if (any) {
+         auto first = g_saved.extract(g_saved.begin());
+         id = std::move(first.key());
+         text = std::move(first.mapped());
+     }
+-    ReleaseSRWLockExclusive(&g_fileLock);
+     return any;
+ }
+ 

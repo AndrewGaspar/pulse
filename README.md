@@ -49,7 +49,14 @@ PROTON_ENABLE_WAYLAND=1 PROTON_USE_WOW64=1 WINEDLLOVERRIDES="d3d9=n,b" %command%
 ```
 
 `PROTON_USE_WOW64=1` is for the Wayland driver: without it, the game sees no video memory and
-won't start. If the display isn't in HDR mode, the game runs as if HDR was off. Turning the
+won't start.
+
+**Saves:** with `PROTON_USE_WOW64=1`, Proton can give the game an old name in its list of saves. In
+tests that crashed the game after a few saves in one session, with or without mods, and it could make
+a used slot look free. Patch 0016 corrects the list; don't use that setting with this game without
+it. It was seen with a stand-in for Steam; whether the real client triggers it isn't known.
+
+If the display isn't in HDR mode, the game runs as if HDR was off. Turning the
 desktop's HDR off during play isn't noticed until a restart.
 
 The settings are in `pulse.ini` beside `d3d9.dll` ([`quiver/pulse.ini`](quiver/pulse.ini) lists

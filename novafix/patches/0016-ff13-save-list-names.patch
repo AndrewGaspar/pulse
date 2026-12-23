@@ -1,0 +1,748 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b9c4243..b215dfd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -113,6 +113,8 @@ set(NOVAFIX_SOURCES
+     src/game/titles/ff13/ui/prompts/prompt_layout_registry.cpp
+     src/game/titles/ff13/ui/prompts/prompt_mode_manager.cpp
+     src/game/titles/ff13/ui/scissor_fix.cpp
++    src/game/titles/ff13/saves/save_list_hook.cpp
++    src/game/titles/ff13/saves/save_list_names.cpp
+     src/game/titles/ff13/titan_route_correction.cpp
+     src/game/titles/ff13/ui/addon_notification.cpp
+     src/game/titles/ff13_2/title_adapter.cpp
+diff --git a/src/game/titles/ff13/saves/save_list_hook.cpp b/src/game/titles/ff13/saves/save_list_hook.cpp
+new file mode 100644
+index 0000000..b258567
+--- /dev/null
++++ b/src/game/titles/ff13/saves/save_list_hook.cpp
+@@ -0,0 +1,63 @@
++#include "game/titles/ff13/saves/save_list_names.h"
++
++#include "compat/platform.h"
++#include "diagnostics/log.h"
++#include "game/core/image_view.h"
++#include "patch/relative_branch.h"
++#include "patch/transaction.h"
++
++#include <windows.h>
++
++#include <optional>
++
++namespace novafix::game::ff13_save_list {
++namespace {
++
++// The only place where the game takes a file name from Steam:
++// mov edx, [eax+14h]; call edx
++constexpr std::uint32_t kNameCallRva = 0x00438FBBu;
++constexpr std::array<std::uint8_t, 5> kNameCall{0x8B, 0x50, 0x14, 0xFF, 0xD2};
++
++// The same storage the wrapper uses, from the game's own steam_api.dll
++steam_cloud::remote_storage::Interface* Storage() {
++    using Getter = steam_cloud::remote_storage::Interface* (__cdecl*)();
++    const HMODULE steam = GetModuleHandleW(L"steam_api.dll");
++    const auto getter = steam ? reinterpret_cast<Getter>(
++        reinterpret_cast<void*>(GetProcAddress(steam, "SteamRemoteStorage")))
++        : nullptr;
++    return getter ? getter() : nullptr;
++}
++
++const char* __fastcall NameHook(Wrapper* wrapper, void*, int index,
++                                std::int32_t* size) {
++    return NameAt(wrapper, index == 0 ? Storage() : nullptr, index, size);
++}
++
++} // namespace
++
++void Install() {
++    // The fault is in Proton's bridge to Steam; Windows has none
++    if (!compat::IsWine()) return;
++    const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
++    const auto site = image ? image->At(kNameCallRva, kNameCall.size())
++                            : std::nullopt;
++    if (!site) return;
++    const auto call = patch::EncodeRelativeCall32(
++        reinterpret_cast<std::uintptr_t>(site->data()),
++        reinterpret_cast<std::uintptr_t>(&NameHook));
++    static patch::Transaction transaction(
++        "ff13-save-list-names",
++        {const_cast<std::byte*>(site->data()), site->size()},
++        patch::registry::Kind::Detour);
++    if (!call || !transaction.Add(0u, std::as_bytes(std::span{kNameCall}),
++                                  *call)) {
++        return;
++    }
++    const auto status = transaction.Apply();
++    if (status != patch::ApplyStatus::Applied) {
++        LogWarning("Save list: not installed (%s)",
++                   patch::ApplyStatusName(status));
++    }
++}
++
++} // namespace novafix::game::ff13_save_list
+diff --git a/src/game/titles/ff13/saves/save_list_names.cpp b/src/game/titles/ff13/saves/save_list_names.cpp
+new file mode 100644
+index 0000000..cae583c
+--- /dev/null
++++ b/src/game/titles/ff13/saves/save_list_names.cpp
+@@ -0,0 +1,149 @@
++#include "game/titles/ff13/saves/save_list_names.h"
++
++#include "common/guarded_call.h"
++#include "diagnostics/log.h"
++
++#include <algorithm>
++#include <cstring>
++#include <mutex>
++#include <vector>
++
++namespace novafix::game::ff13_save_list {
++namespace {
++
++using Storage = steam_cloud::remote_storage::Interface;
++
++std::mutex g_lock;
++std::array<Save, kSlots> g_list; // the game copies a name before asking again
++int g_count{};
++Wrapper* g_owner{};
++
++const char* OutcomeText(Outcome outcome) {
++    switch (outcome) {
++    case Outcome::UnknownName: return "a file has a name that isn't a save's";
++    case Outcome::CountDiffers: return "the number of files differs";
++    case Outcome::SizesDiffer: return "the file sizes differ";
++    default: return "";
++    }
++}
++
++// Fills g_list for one pass over the saves; false leaves the game to itself
++bool Build(Wrapper* wrapper, Storage* storage) {
++    const int count = wrapper->Count();
++    if (count <= 0) return false;
++    if (count > kSlots) {
++        LogWarning("Save list: %d files, more than the game has slots; "
++                   "left as it is", count);
++        return false;
++    }
++    std::span<Save> listed(g_list.data(), static_cast<std::size_t>(count));
++    for (int i = 0; i < count; ++i) {
++        std::int32_t size{};
++        const char* name = wrapper->Name(i, &size);
++        if (!name || !IsSaveName({name, strnlen(name, sizeof(Save::name))})) {
++            LogWarning("Save list: file %d of %d isn't named like a save; "
++                       "left as it is", i, count);
++            return false;
++        }
++        std::memcpy(listed[i].name.data(), name, sizeof(Save::name));
++        listed[i].size = size;
++    }
++    std::array<Save, kSlots> existing;
++    std::size_t found{};
++    for (int slot = 0; slot < kSlots; ++slot) {
++        Save save = Slot(slot);
++        if (!storage->FileExists(save.name.data())) continue;
++        save.size = storage->GetFileSize(save.name.data());
++        existing[found++] = save;
++    }
++    const Outcome outcome = Resolve(listed, {existing.data(), found});
++    if (outcome == Outcome::Correct) return true;
++    if (outcome == Outcome::Corrected) {
++        LogWarning("Save list: Steam's names were out of date; "
++                   "put right for %d saves", count);
++        return true;
++    }
++    LogWarning("Save list: %s (%d listed, %u found); left as it is",
++               OutcomeText(outcome), count, static_cast<unsigned>(found));
++    return false;
++}
++
++} // namespace
++
++Save Slot(int slot) {
++    Save save{{'f', 'f', '1', '3', '-', '0', '0', '.', 'd', 'a', 't', '\0'}, 0};
++    save.name[5] = static_cast<char>('0' + slot / 10);
++    save.name[6] = static_cast<char>('0' + slot % 10);
++    return save;
++}
++
++bool IsSaveName(std::string_view name) {
++    if (name.size() != sizeof(Save::name) - 1) return false;
++    const char tens = name[5], ones = name[6];
++    if (tens < '0' || tens > '9' || ones < '0' || ones > '9') return false;
++    const int slot = (tens - '0') * 10 + ones - '0';
++    return slot < kSlots && name == Slot(slot).name.data();
++}
++
++Outcome Resolve(std::span<Save> listed, std::span<const Save> existing) {
++    if (listed.size() != existing.size()) return Outcome::CountDiffers;
++    const auto sizes = [](std::span<const Save> saves) {
++        std::vector<std::int32_t> all;
++        for (const Save& save : saves) all.push_back(save.size);
++        std::sort(all.begin(), all.end());
++        return all;
++    };
++    if (sizes(listed) != sizes(existing)) return Outcome::SizesDiffer;
++
++    // Keep each name that fits a file not taken yet; the rest are stale
++    std::vector<bool> taken(existing.size()), stale(listed.size());
++    const auto take = [&](const Save& wanted, bool byName) -> const Save* {
++        for (std::size_t i = 0; i < existing.size(); ++i) {
++            if (taken[i] || existing[i].size != wanted.size ||
++                (byName && existing[i].name != wanted.name)) continue;
++            taken[i] = true;
++            return &existing[i];
++        }
++        return nullptr;
++    };
++    bool any{};
++    for (std::size_t i = 0; i < listed.size(); ++i) {
++        stale[i] = !take(listed[i], true);
++        any |= stale[i];
++    }
++    // The game sorts its list by date, which it asks for by name, so which
++    // index gets which of the missing names makes no difference to it. Equal
++    // sizes overall mean that one is always left for each.
++    for (std::size_t i = 0; i < listed.size(); ++i) {
++        if (stale[i]) listed[i] = *take(listed[i], false);
++    }
++    return any ? Outcome::Corrected : Outcome::Correct;
++}
++
++const char* NameAt(Wrapper* wrapper, Storage* storage, int index,
++                   std::int32_t* size) {
++    {
++        std::scoped_lock lock(g_lock);
++        if (index == 0) {
++            g_owner = nullptr;
++            bool built{};
++            if (storage && !guarded_call::Run([&] {
++                    built = Build(wrapper, storage);
++                })) {
++                LogWarning("Save list: asking Steam failed; left as it is");
++                built = false;
++            }
++            if (built) {
++                g_owner = wrapper;
++                g_count = wrapper->Count();
++            }
++        }
++        if (g_owner == wrapper && index >= 0 && index < g_count) {
++            if (size) *size = g_list[index].size;
++            return g_list[index].name.data();
++        }
++    }
++    return wrapper->Name(index, size);
++}
++
++} // namespace novafix::game::ff13_save_list
+diff --git a/src/game/titles/ff13/saves/save_list_names.h b/src/game/titles/ff13/saves/save_list_names.h
+new file mode 100644
+index 0000000..cde93e8
+--- /dev/null
++++ b/src/game/titles/ff13/saves/save_list_names.h
+@@ -0,0 +1,55 @@
++#pragma once
++
++#include "game/steam/steam_remote_storage_interface.h"
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <span>
++#include <string_view>
++
++// The game lists its Steam Cloud saves by asking for a name per index. In
++// Proton's wow64 mode that name can be the text of an older file, so the list
++// holds a save twice (which crashes the game) or misses one. Everything here
++// only reads: no file is written, renamed or deleted.
++namespace novafix::game::ff13_save_list {
++
++inline constexpr int kSlots = 99; // ff13-00.dat to ff13-98.dat
++
++struct Save {
++    std::array<char, 12> name{}; // "ff13-00.dat" and its terminator
++    std::int32_t size{};
++};
++
++// The game's own wrapper around Steam's storage, as sgw.dll lays it out
++struct Wrapper {
++    virtual const char* __thiscall Language() = 0;
++    virtual void __thiscall Achievement(const char*) = 0;
++    virtual bool __thiscall Usable() = 0;
++    virtual void __thiscall Refresh() = 0;
++    virtual int __thiscall Count() = 0;
++    virtual const char* __thiscall Name(int index, std::int32_t* size) = 0;
++};
++
++enum class Outcome {
++    Correct,       // every name was right
++    Corrected,     // some were stale; `list` holds the right ones
++    UnknownName,   // from here on the game's own list is left alone
++    CountDiffers,
++    SizesDiffer,
++};
++
++Save Slot(int slot);
++bool IsSaveName(std::string_view name);
++
++// Puts the names Steam gave (`listed`) right, going by the files that exist
++Outcome Resolve(std::span<Save> listed, std::span<const Save> existing);
++
++// The answer to the game's question "what is file `index` called?"
++const char* NameAt(Wrapper* wrapper,
++                   steam_cloud::remote_storage::Interface* storage,
++                   int index, std::int32_t* size);
++
++void Install();
++
++} // namespace novafix::game::ff13_save_list
+diff --git a/src/runtime/bootstrap.cpp b/src/runtime/bootstrap.cpp
+index d9b4839..835c60f 100644
+--- a/src/runtime/bootstrap.cpp
++++ b/src/runtime/bootstrap.cpp
+@@ -13,6 +13,7 @@
+ #include "game/titles/ff13/rendering/gpu_sync_opt.h"
+ #include "game/titles/ff13/rendering/nautilus_crash_fix.h"
+ #include "game/titles/ff13/rendering/simd_math_opt.h"
++#include "game/titles/ff13/saves/save_list_names.h"
+ #include "game/titles/ff13/timing/fast_mutex.h"
+ #include "game/titles/ff13/ui/addon_notification.h"
+ #include "game/core/game_profile.h"
+@@ -196,6 +197,7 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID parameter, PVOID*) {
+             game::ff13_simd_math_opt::Initialize();
+             game::ff13_gpu_sync_opt::Initialize();
+             batch.Commit();
++            game::ff13_save_list::Install();
+         }
+     } else if (profile.title == game::Title::FinalFantasyXIII2) {
+         game::steam_cloud::InstallEarly();
+diff --git a/tests/save_list/run.sh b/tests/save_list/run.sh
+new file mode 100755
+index 0000000..d4438cf
+--- /dev/null
++++ b/tests/save_list/run.sh
+@@ -0,0 +1,19 @@
++#!/bin/bash
++# Builds and runs the test of FFXIII's save list under Wine, with no display.
++#   WINEPREFIX=... CXX="i686-w64-mingw32-clang++ ..." tests/save_list/run.sh
++set -euo pipefail
++root=$(cd "$(dirname "$0")/../.." && pwd)
++out=$(mktemp -d); trap 'rm -rf -- "$out"' EXIT
++# As CMakeLists.txt does: the one object with Windows' own exception handling
++"$(dirname "$(command -v i686-w64-mingw32-clang++)")/clang++" \
++  --target=i686-pc-windows-msvc -O2 -fno-exceptions -fno-rtti \
++  -c "$root/src/common/guarded_call.cpp" -o "$out/guarded_call.obj"
++${CXX:-i686-w64-mingw32-clang++} -std=c++20 -O2 -Wall -Wextra -Werror -mconsole \
++  -static -fuse-ld=lld -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -I"$root/src" \
++  "$root"/tests/save_list/save_list_test.cpp \
++  "$root"/src/game/titles/ff13/saves/save_list_names.cpp \
++  "$out/guarded_call.obj" -o "$out/test.exe" \
++  -Wl,--whole-archive -lwinpthread -Wl,--no-whole-archive 2> >(grep -v "duplicate section" >&2)
++export WINEDEBUG=${WINEDEBUG:--all} WINEDLLOVERRIDES="mscoree,mshtml="
++unset DISPLAY WAYLAND_DISPLAY
++wine "$out/test.exe"
+diff --git a/tests/save_list/save_list_test.cpp b/tests/save_list/save_list_test.cpp
+new file mode 100644
+index 0000000..7aa796a
+--- /dev/null
++++ b/tests/save_list/save_list_test.cpp
+@@ -0,0 +1,399 @@
++// FFXIII's save list against a pretend Steam whose strings go stale the way
++// they do in Proton's wow64 mode. After every step the game's list is compared
++// with the true folder.
++#include "game/titles/ff13/saves/save_list_names.h"
++
++#include "diagnostics/log.h"
++
++#include <algorithm>
++#include <cstdarg>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <random>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace list = novafix::game::ff13_save_list;
++namespace steam = novafix::game::steam_cloud::remote_storage;
++
++namespace novafix {
++std::atomic_bool g_debugLogActive{};
++int g_warnings{};
++std::string g_last;
++bool IsLogEnabled(LogLevel level) { return level <= LogLevel::Warning; }
++void LogMessage(LogLevel, const char* format, ...) {
++    char text[512];
++    va_list arguments;
++    va_start(arguments, format);
++    vsnprintf(text, sizeof(text), format, arguments);
++    va_end(arguments);
++    g_last = text;
++    ++g_warnings;
++}
++} // namespace novafix
++
++namespace {
++
++int g_checks{}, g_failed{};
++#define CHECK(condition)                                                      \
++    do {                                                                      \
++        ++g_checks;                                                           \
++        if (!(condition) && ++g_failed <= 20)                                 \
++            printf("FAILED line %d: %s\n", __LINE__, #condition);             \
++    } while (false)
++
++struct File {
++    std::string content;
++    std::int64_t time{};
++    bool operator==(const File&) const = default;
++};
++using Folder = std::map<std::string, File>;
++
++// Steam's 64-bit side: few addresses, so that they are used again
++class Bridge {
++public:
++    explicit Bridge(int addresses) : addresses_(addresses) {}
++    // 0 addresses: one for each index, the same every time
++    int Place(int index, std::mt19937& random) {
++        return addresses_ ? static_cast<int>(random() % addresses_) : index;
++    }
++    // As steamclient_get_unix_buffer: known by address and length, never by text
++    const char* Buffer(int address, const std::string& text) {
++        auto& copy = copies_[{address, text.size()}];
++        if (!copy) copy = new std::string(text); // kept for good, as Proton does
++        return copy->c_str();
++    }
++private:
++    int addresses_;
++    std::map<std::pair<int, std::size_t>, const std::string*> copies_;
++};
++
++struct Storage : steam::Interface {
++    Folder folder;
++    Bridge bridge;
++    std::mt19937 random;
++    int writes{}, deletes{}, other{}, asked{};
++    bool fault{}, wrongSize{};
++
++    Storage(int addresses, unsigned seed) : bridge(addresses), random(seed) {}
++
++    const Folder::value_type& At(int index) {
++        return *std::next(folder.begin(), index);
++    }
++    bool FileWrite(const char* name, const void* data, std::int32_t size) override {
++        ++writes;
++        static std::int64_t clock = 1000;
++        folder[name] = {{static_cast<const char*>(data),
++                         static_cast<std::size_t>(size)}, ++clock};
++        return true;
++    }
++    std::int32_t FileRead(const char* name, void* data, std::int32_t size) override {
++        const auto file = folder.find(name);
++        if (file == folder.end()) return 0;
++        const int count = std::min<int>(size, static_cast<int>(file->second.content.size()));
++        memcpy(data, file->second.content.data(), count);
++        return count;
++    }
++    bool FileForget(const char*) override { ++other; return false; }
++    bool FileDelete(const char* name) override {
++        ++deletes;
++        return folder.erase(name) != 0;
++    }
++    steam::SteamApiCall FileShare(const char*) override { ++other; return 0; }
++    bool SetSyncPlatforms(const char*, std::uint32_t) override { ++other; return false; }
++    steam::UGCFileWriteStreamHandle FileWriteStreamOpen(const char*) override { ++other; return 0; }
++    bool FileWriteStreamWriteChunk(steam::UGCFileWriteStreamHandle, const void*,
++                                   std::int32_t) override { ++other; return false; }
++    bool FileWriteStreamClose(steam::UGCFileWriteStreamHandle) override { ++other; return false; }
++    bool FileWriteStreamCancel(steam::UGCFileWriteStreamHandle) override { ++other; return false; }
++    bool FileExists(const char* name) override {
++        ++asked;
++        if (fault) *reinterpret_cast<volatile int*>(8) = 0;
++        return folder.contains(name);
++    }
++    bool FilePersisted(const char*) override { ++other; return true; }
++    std::int32_t GetFileSize(const char* name) override {
++        const auto file = folder.find(name);
++        return file == folder.end()
++            ? 0 : static_cast<std::int32_t>(file->second.content.size()) + wrongSize;
++    }
++    std::int64_t GetFileTimestamp(const char* name) override {
++        const auto file = folder.find(name);
++        return file == folder.end() ? 0 : file->second.time;
++    }
++    std::uint32_t GetSyncPlatforms(const char*) override { ++other; return 0; }
++    std::int32_t GetFileCount() override { return static_cast<int>(folder.size()); }
++    const char* GetFileNameAndSize(std::int32_t index, std::int32_t* size) override {
++        const auto& [name, file] = At(index);
++        *size = static_cast<std::int32_t>(file.content.size());
++        return bridge.Buffer(bridge.Place(index, random), name);
++    }
++    bool GetQuota(std::int32_t*, std::int32_t*) override { return true; }
++    bool IsCloudEnabledForAccount() override { return true; }
++    bool IsCloudEnabledForApp() override { return true; }
++};
++
++struct Wrapper : list::Wrapper {
++    Storage& storage;
++    int count{}, off{};
++    explicit Wrapper(Storage& s) : storage(s) {}
++    const char* __thiscall Language() override { return "english"; }
++    void __thiscall Achievement(const char*) override {}
++    bool __thiscall Usable() override { return true; }
++    void __thiscall Refresh() override { count = storage.GetFileCount() + off; }
++    int __thiscall Count() override { return count; }
++    const char* __thiscall Name(int index, std::int32_t* size) override {
++        return index < count ? storage.GetFileNameAndSize(index, size) : nullptr;
++    }
++};
++
++struct Entry {
++    int slot{};
++    std::string name;
++    std::int64_t time{};
++};
++
++// What the game does when its save or load screen opens
++struct Game {
++    std::vector<Entry> entries;
++    int free{-1}; // the slot a new save would take
++    bool crashed{};
++
++    void List(Wrapper& wrapper, bool fixed) {
++        entries.clear();
++        crashed = false;
++        std::set<int> open;
++        for (int slot = 0; slot < 99; ++slot) open.insert(slot);
++        wrapper.Refresh();
++        const int count = wrapper.Count();
++        for (int i = 0; i < count; ++i) {
++            std::int32_t size{};
++            const char* answer = fixed
++                ? list::NameAt(&wrapper, i == 0 ? &wrapper.storage : nullptr, i, &size)
++                : wrapper.Name(i, &size);
++            const std::string name = answer;
++            int slot{};
++            if (sscanf(name.c_str(), "ff13-%02d.dat", &slot) != 1) continue;
++            entries.push_back({slot, name, wrapper.storage.GetFileTimestamp(name.c_str())});
++            if (!open.erase(slot)) { crashed = true; return; }
++        }
++        std::stable_sort(entries.begin(), entries.end(),
++                         [](const Entry& a, const Entry& b) { return a.time > b.time; });
++        free = entries.size() >= 99 || open.empty() ? -1 : *open.begin();
++    }
++};
++
++std::string NameOf(int slot) { return list::Slot(slot).name.data(); }
++
++bool Matches(const Game& game, const Folder& folder) {
++    if (game.crashed) return false;
++    std::vector<Entry> wanted;
++    int free = -1;
++    for (int slot = 0; slot < 99; ++slot) {
++        const auto file = folder.find(NameOf(slot));
++        if (file != folder.end()) wanted.push_back({slot, file->first, file->second.time});
++        else if (free < 0) free = slot;
++    }
++    std::stable_sort(wanted.begin(), wanted.end(),
++                     [](const Entry& a, const Entry& b) { return a.time > b.time; });
++    return free == game.free && wanted.size() == game.entries.size() &&
++        std::equal(wanted.begin(), wanted.end(), game.entries.begin(),
++                   [](const Entry& a, const Entry& b) {
++                       return a.slot == b.slot && a.name == b.name && a.time == b.time;
++                   });
++}
++
++void Write(Storage& storage, int slot, bool sameSize) {
++    static int serial;
++    std::string content = "save " + std::to_string(++serial) + ' ';
++    content.resize(sameSize ? 64 : 40 + storage.random() % 5, '.');
++    storage.FileWrite(NameOf(slot).c_str(), content.data(),
++                      static_cast<int>(content.size()));
++}
++
++struct Totals { int lists{}, wrong{}, crashes{}, corrected{}, overwrites{}; };
++
++// A session of saving, overwriting and deleting, listing before every step
++void Session(int saves, bool sameSize, int addresses, unsigned seed, bool fixed,
++             Totals& totals) {
++    Storage storage(addresses, seed);
++    Wrapper wrapper(storage);
++    std::vector<int> slots(99);
++    for (int i = 0; i < 99; ++i) slots[i] = i;
++    std::shuffle(slots.begin(), slots.end(), storage.random);
++    for (int i = 0; i < saves; ++i) Write(storage, slots[i], sameSize);
++    Game game;
++    for (int step = 0; step < 12; ++step) {
++        const Folder before = storage.folder;
++        const int writes = storage.writes, deletes = storage.deletes;
++        const int warnings = novafix::g_warnings;
++        game.List(wrapper, fixed);
++        ++totals.lists;
++        totals.crashes += game.crashed;
++        const bool right = Matches(game, storage.folder);
++        totals.wrong += !right;
++        // The next new save would go over an old one
++        totals.overwrites += !game.crashed && game.free >= 0 &&
++            storage.folder.contains(NameOf(game.free));
++        if (!fixed) {
++            // Keep going from the truth: only the listing is of interest
++            if (step % 2 && !storage.folder.empty()) {
++                const int index = static_cast<int>(storage.random() % storage.folder.size());
++                const std::string name = storage.At(index).first;
++                storage.FileDelete(name.c_str());
++            } else {
++                Write(storage, static_cast<int>(storage.random() % 99), sameSize);
++            }
++            continue;
++        }
++        totals.corrected += novafix::g_warnings - warnings;
++        CHECK(right);
++        CHECK(storage.folder == before);
++        CHECK(storage.writes == writes && storage.deletes == deletes && !storage.other);
++        if (!right) return;
++        // Every entry loads its own file
++        for (const Entry& entry : game.entries) {
++            char data[128];
++            const int size = storage.FileRead(entry.name.c_str(), data, sizeof(data));
++            CHECK(std::string(data, size) == before.at(NameOf(entry.slot)).content);
++        }
++        // Then one step, as the game does it, may change one file only
++        std::string changed;
++        const unsigned what = storage.random() % 4;
++        if (what < 2 && game.free >= 0) {
++            CHECK(!before.contains(NameOf(game.free)));
++            changed = NameOf(game.free);
++            Write(storage, game.free, sameSize);
++        } else if (!game.entries.empty()) {
++            const Entry& entry = game.entries[storage.random() % game.entries.size()];
++            changed = entry.name;
++            if (what == 3) storage.FileDelete(entry.name.c_str());
++            else Write(storage, entry.slot, sameSize);
++        }
++        Folder now = storage.folder, then = before;
++        CHECK(changed.empty() || now != then);
++        now.erase(changed);
++        then.erase(changed);
++        CHECK(now == then);
++    }
++}
++
++// Whatever doesn't add up must give exactly what Steam's names give by themselves
++void LeftAlone(const char* why, auto&& prepare) {
++    int stale{};
++    for (unsigned seed = 1; seed <= 50; ++seed) {
++        Storage a(0, seed), b(0, seed);
++        Wrapper wa(a), wb(b);
++        for (Storage* storage : {&a, &b}) {
++            for (int slot : {0, 1, 2, 5, 7}) Write(*storage, slot, true);
++            // Listed before, then changed: the old names are remembered
++            std::int32_t size{};
++            for (int i = 0; i < 5; ++i) storage->GetFileNameAndSize(i, &size);
++            storage->FileDelete(NameOf(static_cast<int>(seed % 3)).c_str());
++        }
++        prepare(a, wa);
++        prepare(b, wb);
++        wa.Refresh();
++        wb.Refresh();
++        novafix::g_last.clear();
++        const Folder before = a.folder;
++        for (int i = 0; i < wa.Count(); ++i) {
++            if (i >= a.GetFileCount()) break;
++            std::int32_t sa = -1, sb = -1;
++            const char* na = list::NameAt(&wa, i ? nullptr : &a, i, &sa);
++            const char* nb = wb.Name(i, &sb);
++            CHECK(strcmp(na, nb) == 0);
++            stale += a.At(i).first != nb;
++            CHECK(sa == sb);
++        }
++        CHECK(novafix::g_last.find(why) != std::string::npos);
++        CHECK(a.folder == before && a.writes == b.writes &&
++              a.deletes == b.deletes && !a.other);
++    }
++    CHECK(stale > 0);
++}
++
++} // namespace
++
++int main() {
++    // Without the correction the pretend Steam shows the fault
++    Totals plain, fixed;
++    for (int saves = 0; saves <= 99; ++saves) {
++        for (unsigned seed = 0; seed < 8; ++seed) {
++            for (const int addresses : {0, 1, 3, 30, 400}) {
++                const bool sameSize = seed % 2;
++                const unsigned id = saves * 1000 + seed * 10 + 1;
++                Session(saves, sameSize, addresses, id, false, plain);
++                Session(saves, sameSize, addresses, id, true, fixed);
++            }
++        }
++    }
++    printf("as the game is: %d lists, %d wrong: %d crashes, %d would save over "
++           "another save\n", plain.lists, plain.wrong, plain.crashes, plain.overwrites);
++    printf("corrected:      %d lists, %d wrong, %d put right\n",
++           fixed.lists, fixed.wrong, fixed.corrected);
++    CHECK(plain.crashes > 0 && plain.overwrites > 0);
++    CHECK(fixed.wrong == 0 && fixed.corrected > 0);
++
++    // Delete the first of two saves: the game thinks that the other one's slot
++    // is free, and the next new save would go over it
++    for (const bool correct : {false, true}) {
++        Storage storage(0, 1);
++        Wrapper wrapper(storage);
++        Write(storage, 0, true);
++        Write(storage, 1, true);
++        Game game;
++        game.List(wrapper, correct);
++        CHECK(Matches(game, storage.folder));
++        storage.FileDelete("ff13-00.dat");
++        game.List(wrapper, correct);
++        CHECK(Matches(game, storage.folder) == correct);
++        CHECK(game.free == (correct ? 0 : 1));
++    }
++
++    // Fresh strings: nothing is changed and nothing logged
++    {
++        Storage storage(1 << 30, 5);
++        Wrapper wrapper(storage);
++        for (int slot = 0; slot < 99; slot += 2) Write(storage, slot, true);
++        const int warnings = novafix::g_warnings;
++        Game game;
++        game.List(wrapper, true);
++        CHECK(Matches(game, storage.folder));
++        CHECK(novafix::g_warnings == warnings);
++    }
++
++    LeftAlone("isn't named like a save", [](Storage& storage, Wrapper&) {
++        storage.FileWrite("notes.txt", "x", 1);
++    });
++    // Its own name is stale here, so that it looks like a save
++    LeftAlone("number of files differs", [](Storage& storage, Wrapper&) {
++        storage.FileWrite("ff13-99.dat", "x", 1);
++    });
++    LeftAlone("number of files differs", [](Storage&, Wrapper& wrapper) {
++        wrapper.off = -1;
++    });
++    LeftAlone("sizes differ", [](Storage& storage, Wrapper&) {
++        storage.wrongSize = true;
++    });
++    LeftAlone("asking Steam failed", [](Storage& storage, Wrapper&) {
++        storage.fault = true;
++    });
++    {
++        // A stray file whose own name is stale looks like a save
++        Storage storage(1, 9);
++        Wrapper wrapper(storage);
++        for (int slot = 0; slot < 3; ++slot) Write(storage, slot, true);
++        storage.FileWrite("zz13-07.txt", "x", 1);
++        wrapper.Refresh();
++        std::int32_t size{};
++        CHECK(strcmp(list::NameAt(&wrapper, &storage, 0, &size), "ff13-00.dat") == 0);
++        CHECK(novafix::g_last.find("number of files differs") != std::string::npos);
++        // Steam's storage can't be had
++        CHECK(strcmp(list::NameAt(&wrapper, nullptr, 0, &size), "ff13-00.dat") == 0);
++    }
++    printf("%d checks, %d failed\n", g_checks, g_failed);
++    return g_failed != 0;
++}
