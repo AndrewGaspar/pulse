@@ -1,0 +1,78 @@
+From 07fc2e0aaf27ed8206a6cf544e8dc77518ec47fd Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:51:38 -0700
+Subject: [PATCH 13/13] Read the stereo settings beside this DLL, whatever
+ folder the game starts in
+
+---
+ src/d3d9/d3d9_stereo.cpp | 25 ++++++++++++++++++++-----
+ 1 file changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/src/d3d9/d3d9_stereo.cpp b/src/d3d9/d3d9_stereo.cpp
+index 4550bd5d..aa7f89ff 100644
+--- a/src/d3d9/d3d9_stereo.cpp
++++ b/src/d3d9/d3d9_stereo.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <string>
+ 
+ namespace dxvk {
+ 
+@@ -63,9 +64,23 @@ namespace dxvk {
+       return r;
+     }
+ 
+-    uint64_t FileTime(const char* path) {
++    // pulse.ini beside this DLL. Steam starts the game in another folder
++    const wchar_t* IniPath() {
++      static const std::wstring path = [] {
++        HMODULE self = nullptr;
++        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++          reinterpret_cast<LPCWSTR>(&Length), &self);
++        std::wstring p(32768u, L'\0');
++        p.resize(GetModuleFileNameW(self, p.data(), DWORD(p.size())));
++        size_t slash = p.find_last_of(L"\\/");
++        return (slash == std::wstring::npos ? std::wstring() : p.substr(0, slash + 1u)) + L"pulse.ini";
++      }();
++      return path.c_str();
++    }
++
++    uint64_t FileTime(const wchar_t* path) {
+       WIN32_FILE_ATTRIBUTE_DATA d = { };
+-      if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return 0u;
++      if (!GetFileAttributesExW(path, GetFileExInfoStandard, &d)) return 0u;
+       return (uint64_t(d.ftLastWriteTime.dwHighDateTime) << 32u) | d.ftLastWriteTime.dwLowDateTime;
+     }
+ 
+@@ -85,7 +100,7 @@ namespace dxvk {
+ 
+ 
+   bool D3D9Stereo::Read(StereoSettings& settings) {
+-    FILE* f = std::fopen("pulse.ini", "r");
++    FILE* f = _wfopen(IniPath(), L"r");
+     if (!f) return false;
+ 
+     StereoSettings s;
+@@ -145,7 +160,7 @@ namespace dxvk {
+ 
+   D3D9Stereo::D3D9Stereo(D3D9DeviceEx* pDevice, const StereoSettings& settings)
+   : m_device(pDevice), m_set(settings), m_display(SideBySideDisplay()),
+-    m_full(settings.output == StereoSettings::Output::Full || (settings.output == StereoSettings::Output::Auto && m_display)), m_on(true), m_fileTime(FileTime("pulse.ini")) {
++    m_full(settings.output == StereoSettings::Output::Full || (settings.output == StereoSettings::Output::Auto && m_display)), m_on(true), m_fileTime(FileTime(IniPath())) {
+     Logger::info(str::format("Pulse: stereo, side by side", m_display ? " (QUIVER_DISPLAY_STEREO=sbs)" : "",
+       ", ", m_set.separation, " mm, ", m_set.convergence, " m, near ", m_set.nearDepth, "%"));
+     if (m_device->m_d3d9Options.pulseTest)
+@@ -817,7 +832,7 @@ namespace dxvk {
+     m_frame++;
+ 
+     if (!(m_frame % 16u)) {
+-      uint64_t time = FileTime("pulse.ini");
++      uint64_t time = FileTime(IniPath());
+ 
+       if (time && time != m_fileTime && Read(m_set)) {
+         m_fileTime = time;
+-- 
+2.56.1
+

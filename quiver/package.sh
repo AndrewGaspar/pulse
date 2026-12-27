@@ -4,9 +4,9 @@
 # then: quiver mods steam:292120 install OUTDIR
 # LIVE=no: for a Quiver that can't change a running Steam game's settings yet, so
 # that no option claims it can.
-# DLAA=folder: adds DLAA from the output folder of dxvk/build.sh, made with
-# DLSS_SDK. That package holds NVIDIA's library: it is for your own installation
-# and not for redistribution. Without DLAA=, the option isn't offered.
+# DLAA=folder: adds DLAA and stereo 3D from the output folder of dxvk/build.sh,
+# made with DLSS_SDK. That package holds NVIDIA's library: it is for your own
+# installation and not for redistribution. Without DLAA=, neither is offered.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-$here/.work/package}
@@ -34,7 +34,12 @@ if [ -n "${DLAA:-}" ]; then
   echo "Don't redistribute it, and don't commit it." >&2
 else
   sed -i '/value = "DLAA"/d; /^help = "DLAA /d' "$out/quiver-options.toml"
-  sed -i 's/HDR output, DLAA on NVIDIA RTX cards, and/HDR output and/' "$out/quiver-mod.toml"
+  # The 3D page and its options, each block up to the next header
+  awk '/^\[\[page\]\]/ { held = $0; getline; drop = /^id = "stereo"/; if (!drop) print held }
+       /^\[option\./ { drop = /^\[option\."Stereo\./ }
+       !drop' "$out/quiver-options.toml" > "$out/options.tmp"
+  mv "$out/options.tmp" "$out/quiver-options.toml"
+  sed -i 's/HDR output, DLAA on NVIDIA RTX cards, stereo 3D (experimental), and/HDR output and/' "$out/quiver-mod.toml"
 fi
 if [ "${LIVE:-yes}" = no ]; then
   sed -i 's/^apply = "live"/apply = "restart"/' "$out/quiver-options.toml"

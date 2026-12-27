@@ -1,0 +1,129 @@
+From df70506e86d3ef0a0c4aa6fbf23a11b255877ebc Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:20:27 -0700
+Subject: [PATCH 10/13] [d3d9] Stereo: take the lens from the camera, and see
+ cuts that only change it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_stereo.cpp | 42 ++++++++++++++++++++++++++++++----------
+ src/d3d9/d3d9_stereo.h   |  2 ++
+ 2 files changed, 34 insertions(+), 10 deletions(-)
+
+diff --git a/src/d3d9/d3d9_stereo.cpp b/src/d3d9/d3d9_stereo.cpp
+index 9b5a33a5..bf127d62 100644
+--- a/src/d3d9/d3d9_stereo.cpp
++++ b/src/d3d9/d3d9_stereo.cpp
+@@ -323,13 +323,28 @@ namespace dxvk {
+     }
+     m_farRatio = zw / ww;
+     m_nearZ = m_layout == 1 ? m[14] - m_farRatio * m[15] : m[11] - m_farRatio * m[15];
++
++    // The projection alone, from what turns the object's points into the camera's and into the picture's
++    Mat inverse, whole;
++    for (uint32_t i = 0; i < 16; i++)
++      whole[i] = m[m_layout == 1 ? i : 4 * (i % 4) + i / 4];
++
++    if (InvertAffine(Load(&c[m_vs->worldView]), inverse)) {
++      Mat p = Mul(inverse, whole);
++      double side = std::abs(p[1]) + std::abs(p[2]) + std::abs(p[3]) + std::abs(p[4]);
++      if (std::abs(p[0]) > 0.1 && side < 0.001 * std::abs(p[0]) && std::abs(std::abs(p[11]) - 1.0) < 0.001) {
++        m_p00 = float(std::abs(p[0]));
++        m_exact = true;
++      }
++    }
++
+     m_mainP00 = m_p00;
+ 
+-    Mat inverse;
+     if (InvertAffine(Load(&c[m_vs->world]), inverse)) {
+       m_view = Mul(inverse, Load(&c[m_vs->worldView]));
+       m_haveView = true;
+       FindCut();
++      m_lastP00 = m_mainP00;
+     }
+   }
+ 
+@@ -350,6 +365,10 @@ namespace dxvk {
+         double degrees = 2.0 * std::asin(std::min(std::sqrt(turn / 8.0), 1.0)) * 57.29577951;
+         cut = std::sqrt(distance) > 0.5 + 60.0 * m_frameTime || degrees > 3.0 + 400.0 * m_frameTime;
+       }
++
++      // Some shots change only the lens. No zoom doubles the picture within a sixth of a second
++      if (m_lastP00 > 0.0f && m_mainP00 > 0.0f)
++        cut |= std::abs(std::log(m_mainP00 / m_lastP00)) > 0.05 + 4.0 * m_frameTime;
+     }
+ 
+     if (cut) {
+@@ -381,7 +400,7 @@ namespace dxvk {
+     // The last frames of a cutscene's shot come without a Present, so the next one starts here
+     if (depth && m_finished) {
+       m_finished = false;
+-      m_haveLastView = m_haveView; m_lastView = m_view; m_haveView = false;
++      m_haveLastView = m_haveView; m_lastView = m_view; m_haveView = m_exact = false;
+       m_frame++;
+     }
+ 
+@@ -401,19 +420,22 @@ namespace dxvk {
+         float w = layout == 1 ? Length(m[3], m[7], m[11]) : Length(m[12], m[13], m[14]);
+         float aspect = state.viewport.Height ? float(state.viewport.Width) / float(state.viewport.Height) : 1.0f;
+ 
+-        // An object that isn't stretched shows the camera's own scale
+-        if (std::abs(y / x / aspect - 1.0f) < 0.01f || m_p00 <= 0.0f)
++        if (depth && reg == m_vs->wvp && !m_haveView && m_vs->world >= 0 && m_vs->worldView >= 0)
++          FindCamera(m);
++
++        // Without that, an object that isn't stretched shows the camera's scale. So does one for another
++        // camera, as in small pictures within the picture
++        if ((std::abs(y / x / aspect - 1.0f) < 0.01f && !(m_exact && std::abs(x / w / m_mainP00 - 1.0f) < 0.02f)) || m_p00 <= 0.0f)
+           m_p00 = x / w;
++        else if (m_exact && std::abs(x / w / m_mainP00 - 1.0f) < 0.02f)
++          m_p00 = m_mainP00;
+ 
+         auto& e = m_matrices[m_matrixCount++];
+         e.reg = reg; e.hud = false; e.p00 = m_p00;
+         std::memcpy(e.value, m, sizeof(e.value));
+ 
+-        if (depth && reg == m_vs->wvp) {
++        if (depth && reg == m_vs->wvp)
+           m_depth = rt;
+-          if (!m_haveView && m_vs->world >= 0 && m_vs->worldView >= 0)
+-            FindCamera(m);
+-        }
+       }
+     }
+ 
+@@ -664,7 +686,7 @@ namespace dxvk {
+       m_nearestFrame = r.frame;
+ 
+       if (m_log && !(m_frame % 30u))
+-        std::fprintf(m_log, "%u nearest %.3f eased %.3f p00 %.3f\n", m_frame, nearest, m_nearest, m_mainP00);
++        std::fprintf(m_log, "%u nearest %.3f eased %.3f p00 %.3f%s\n", m_frame, nearest, m_nearest, m_mainP00, m_exact ? "" : " guessed");
+     }
+ 
+     if (m_depth == nullptr || !m_haveView)
+@@ -743,7 +765,7 @@ namespace dxvk {
+     m_finished = false;
+     m_haveLastView = m_haveView;
+     m_lastView = m_view;
+-    m_haveView = false;
++    m_haveView = m_exact = false;
+     m_depth = nullptr;
+     m_frame++;
+ 
+diff --git a/src/d3d9/d3d9_stereo.h b/src/d3d9/d3d9_stereo.h
+index babcba00..2eb29397 100644
+--- a/src/d3d9/d3d9_stereo.h
++++ b/src/d3d9/d3d9_stereo.h
+@@ -98,6 +98,8 @@ namespace dxvk {
+     // Camera of the frame
+     int32_t  m_layout = 1;                // how the shaders keep matrices, 1: x of a point is v * column 0 ... see Layout
+     float    m_p00 = 0.0f, m_mainP00 = 0.0f;
++    float    m_lastP00 = 0.0f;
++    bool     m_exact = false;             // the scale is the camera's own, not one guessed from an object
+     double   m_nearZ = 0.1, m_farRatio = 1.0;
+     bool     m_haveView = false, m_haveLastView = false, m_finished = false;
+     std::array<double, 16> m_view = { }, m_lastView = { };
+-- 
+2.56.1
+

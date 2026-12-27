@@ -13,7 +13,7 @@ game files, and nothing here changes the game's executable on disk or its Steam 
 | Settings in [Quiver](https://github.com/AndrewGaspar/quiver), no launcher window | working ([below](#quiver-mod)); changing them while a Steam game runs is new and not confirmed in play yet |
 | DLAA | working, as an anti-aliasing choice for NVIDIA RTX cards ([below](#dlaa)); 4x MSAA is still the default |
 | Frame generation | works in a stand-alone test ([`experiments/dlss-helper`](experiments/dlss-helper)), not in the game yet |
-| Stereo 3D | first proof, in development |
+| Stereo 3D | working, experimental ([below](#stereo-3d)); movies are still flat |
 | Ambient occlusion, soft shadows | planned |
 
 ## Centred HUD
@@ -97,6 +97,28 @@ With a still camera, hair and leaves are smoother than with 8x MSAA. Known fault
 
 "16x MSAA" is gone from the settings: on this card the game made 8x of it.
 
+## Stereo 3D
+
+The changed [DXVK](dxvk) draws every 3D object once for each eye, both from the same game frame, and puts the two pictures
+side by side: for 3D glasses, glasses-free 3D screens and Quiver's 3D streams. Off by default (`[Stereo]` in `pulse.ini`,
+the "3D" page in Quiver). With `Mode=Auto` it comes on when Quiver runs the game for a side-by-side display
+(`QUIVER_DISPLAY_STEREO=sbs`), and the game plays as usual everywhere else.
+
+- **Depth**, the **distance of the screen** and the **depth of near things** are separate and change live. The last one makes
+  people near the camera stand out more or less, and leaves the horizon where it is.
+- **Limits:** cutscene close-ups come much closer than anything in the field. The most that things may stand in front of the
+  screen is 9% of the picture's width by default, which is a lot; lower it if your eyes disagree.
+- Damage numbers, target markers and skill labels are at their enemy's depth. Menus, gauges and subtitles are at the screen.
+
+RTX 5090, 4x MSAA, two eyes of 2560x1440: 290 fps in the field in HDR, against 310 with one eye.
+
+Known limits:
+
+- No DLAA in 3D: the game's own MSAA is used.
+- Movies are flat, the same picture for both eyes.
+- For one frame after a cut the depth can be smaller than in the rest of the shot.
+- Tried on 3D glasses in one session so far, and at length only in the lab.
+
 ## Quiver mod
 
 `quiver/` makes a mod package for Quiver, with all settings on the mod's options page. It also
@@ -107,7 +129,7 @@ novafix/build.sh && quiver/package.sh
 quiver mods steam:292120 install quiver/.work/package
 ```
 
-For DLAA, build `dxvk/` too (see [its notes](dxvk/README.md)) and add its output folder. That package holds
+For DLAA and stereo 3D, build `dxvk/` too (see [its notes](dxvk/README.md)) and add its output folder. That package holds
 NVIDIA's `nvngx_dlss.dll`, so it is for your own installation, not for passing on:
 
 ```sh

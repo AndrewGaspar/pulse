@@ -1,8 +1,8 @@
 # DXVK patches for Final Fantasy XIII
 
-DLAA for the game: DXVK finds the 3D scene, gives it camera jitter and motion vectors, and has a 64-bit helper program run DLSS on it before bloom and HUD are drawn. Frame generation and stereo are to use the same parts. An altered version of DXVK, under DXVK's own zlib/libpng licence; not supported by its authors.
+DLAA for the game: DXVK finds the 3D scene, gives it camera jitter and motion vectors, and has a 64-bit helper program run DLSS on it before bloom and HUD are drawn. It also draws the game in stereo. Frame generation is to use the same parts. An altered version of DXVK, under DXVK's own zlib/libpng licence; not supported by its authors.
 
-A 32-bit `d3d9.dll` for NovaFix's local DXVK slot (`D3D9Backend=LocalDXVK`): the DXVK of GE-Proton11-19 (`167f9de1`) plus eight patches, and `pulse-dlss.exe` (see [dlss/](dlss/README.md)).
+A 32-bit `d3d9.dll` for NovaFix's local DXVK slot (`D3D9Backend=LocalDXVK`): the DXVK of GE-Proton11-19 (`167f9de1`) plus thirteen patches, and `pulse-dlss.exe` (see [dlss/](dlss/README.md)).
 
 ## Build and use
 `DLSS_SDK=/path/to/DLSS ./build.sh OUTDIR` makes `dxvk.dll`, `dxvk.conf`, `pulse-dlss.exe` and a copy of NVIDIA's `nvngx_dlss.dll`. Put all four beside NovaFix's `d3d9.dll`. NVIDIA's files are not in this repository.
@@ -31,13 +31,18 @@ There is no sharpening.
 | Patch | What it does |
 |---|---|
 | patches-dxvk/0001 | Images and timeline semaphores that a 64-bit helper process can open. Does nothing until the new interface is used |
-| patches-dxvk/0002 | Vertex shaders can move every vertex by a value in push data: `clip.xy += a.xy * clip.w + a.zw`. Camera jitter uses `a.xy`; a stereo eye would use `a.x += s*P00*e/zc`, `a.z = -s*P00*e` |
+| patches-dxvk/0002 | Vertex shaders can move every vertex by a value in push data: `clip.xy += a.xy * clip.w + a.zw`. Camera jitter uses `a.xy`; a stereo eye could use `a.x += s*P00*e/zc`, `a.z = -s*P00*e` |
 | patches-dxvk/0003 | Finds the 3D scene, turns off multisampling, applies jitter, writes motion vectors, detects camera cuts |
 | patches-dxvk/0004 | Sends the scene to the helper and puts the result in its place; the options above |
 | patches-dxvk/0005 | What else changes without multisampling: hair, depth of field, HDR marks, frames without `Present` |
 | patches-dxvk/0006 | Waits up to a minute for the first start of the helper |
 | patches-dxvk/0007 | Keeps thin hair whole while the camera moves |
 | patches-dxvk/0008 | Measures small camera turns without rounding, so that a resting camera counts as resting at any frame rate |
+| patches-dxvk/0009 | Stereo: draws the scene for both eyes from one frame, finds camera cuts, limits the depth, shows the eyes side by side |
+| patches-dxvk/0010 | Stereo: takes the lens from the camera, and sees cuts that only change it |
+| patches-dxvk/0011 | Stereo: HUD parts at a depth the game's side gives; a new shot's nearest distance is read at once |
+| patches-dxvk/0012 | Stereo: the near limit holds for those HUD parts too |
+| patches-dxvk/0013 | Stereo: reads `pulse.ini` beside the DLL. Steam starts the game in another folder |
 | patches-dxbc-spirv/0001 | Room for a second set of vertex constants (last frame's) |
 
 ## How a frame looks
@@ -63,6 +68,9 @@ The picture goes to DLSS as displayed (gamma), not in linear light. HDR scenes a
 - **Depth of field:** the game picks the sharp or the blurred picture for each pixel by its depth, after DLAA. Depth has one sample and moves with the jitter, which put bright steps back into smooth outlines. "How far out of focus" is now smoothed over time as well, and the game's shader gets a depth made from that.
 - **The HDR mod's highlight marks** (sky and crystals, in the scene's alpha) pass through DLAA. Their edges are smoothed over time in the same way. All other alpha stays exactly as drawn.
 - **Frames that are never shown:** at the end of a cutscene's shot NovaFix leaves out `Present` for some frames. The next frame is then recognised by its pre-pass; before that, the first picture of each new shot had no DLAA.
+
+## Stereo
+Read from `[Stereo]` in `pulse.ini`; without that file there is no stereo. Every draw of the scene is made twice, the second time into a second set of targets, with the camera's matrices in the shader constants moved to the other eye. The game's own thread does its work once. Shadow maps are shared. The nearest distance in the depth picture is read back for the limits. More depth for near things works like more separation, with the screen's distance changed in step so that the horizon stays where it is. DLAA is off while stereo is on: its history and helper know one view.
 
 ## Control files for tests, beside the game's exe
 Read only with `d3d9.pulseTest = True`.

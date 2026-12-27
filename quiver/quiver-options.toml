@@ -34,6 +34,15 @@ title = "Quality"
 options = ["Quality.AntiAliasing", "Quality.ShadowDetail", "Quality.TextureFiltering"]
 
 [[page]]
+id = "stereo"
+title = "3D"
+options = ["Stereo.Mode", "Stereo.Output", "Stereo.Separation", "Stereo.NearDepth", "Stereo.Convergence", "Stereo.HudDepth", "Stereo.SwapEyes"]
+
+[[page.group]]
+title = "Limits"
+options = ["Stereo.LimitNear", "Stereo.LimitFar"]
+
+[[page]]
 id = "hud"
 title = "HUD"
 options = ["HUD.Centred", "HUD.FrameRateCounter"]
@@ -297,6 +306,113 @@ values = [
   { value = "16", label = "16x" },
 ]
 apply = "live"
+
+# 3D. The game's DXVK reads these itself
+
+[option."Stereo.Mode"]
+type = "enum"
+label = "Stereo 3D"
+help = "Draws the game once for each eye, side by side, for 3D glasses and glasses-free 3D screens (experimental). Costs frame rate, and uses the game's own anti-aliasing instead of DLAA."
+values = [
+  { value = "Off", label = "Off" },
+  { value = "Auto", label = "On stereo displays", help = "When Quiver runs the game for a side-by-side 3D display or stream." },
+  { value = "SBS", label = "Always" },
+]
+stereo = { auto = "Auto", sbs = "SBS", off = "Off" }
+apply = "restart"
+
+[option."Stereo.Output"]
+type = "enum"
+label = "Packing"
+values = [
+  { value = "Auto", label = "Automatic", help = "Full on Quiver's side-by-side displays, half everywhere else." },
+  { value = "HSBS", label = "Half side by side", help = "Each eye squeezed into half of the screen." },
+  { value = "SBS", label = "Full side by side", help = "Each eye at its full width, for a screen twice as wide, such as 3840x1080." },
+]
+stereo = { auto = "Auto", sbs = "SBS" }
+level = "advanced"
+apply = "restart"
+when = { "Stereo.Mode" = ["Auto", "SBS"] }
+
+[option."Stereo.Separation"]
+type = "float"
+label = "Depth"
+help = "How far each eye is from the middle. More makes everything deeper, near and far."
+min = 0
+max = 100
+step = 2.5
+unit = "mm"
+apply = "live"
+when = { "Stereo.Mode" = ["Auto", "SBS"] }
+
+[option."Stereo.NearDepth"]
+type = "float"
+label = "Depth of near things"
+help = "How strongly people and things near the camera stand out. The far distance stays where it is."
+min = 0
+max = 300
+step = 10
+unit = "%"
+apply = "live"
+when = { "Stereo.Mode" = ["Auto", "SBS"] }
+
+[option."Stereo.Convergence"]
+type = "float"
+label = "Distance of the screen"
+help = "Things nearer than this come out of the screen, things farther away lie behind it."
+min = 0.5
+max = 50
+step = 0.5
+unit = "m"
+special = [{ value = "Parallel", label = "Endless: everything in front" }]
+level = "advanced"
+apply = "live"
+when = { "Stereo.Mode" = ["Auto", "SBS"] }
+
+[option."Stereo.HudDepth"]
+type = "float"
+label = "HUD depth"
+help = "How far the HUD, menus and subtitles float in front of the screen, in percent of the picture's width."
+min = -3
+max = 5
+step = 0.25
+unit = "%"
+level = "advanced"
+apply = "live"
+when = { "Stereo.Mode" = ["Auto", "SBS"] }
+
+[option."Stereo.SwapEyes"]
+type = "bool"
+format = "onoff"
+label = "Swap left and right"
+level = "advanced"
+apply = "live"
+when = { "Stereo.Mode" = ["Auto", "SBS"] }
+
+[option."Stereo.LimitNear"]
+type = "float"
+label = "Most in front of the screen"
+help = "Close-ups get less depth once something would come out farther than this, in percent of the picture's width. Higher is more dramatic and harder on the eyes."
+min = 0
+max = 20
+step = 0.5
+unit = "%"
+special = [{ value = "Off", label = "No limit" }]
+apply = "live"
+when = { "Stereo.Mode" = ["Auto", "SBS"] }
+
+[option."Stereo.LimitFar"]
+type = "float"
+label = "Most behind the screen"
+help = "Limits how far apart the distance is for the two eyes, in percent of the picture's width."
+min = 0
+max = 10
+step = 0.25
+unit = "%"
+special = [{ value = "Off", label = "No limit" }]
+level = "advanced"
+apply = "live"
+when = { "Stereo.Mode" = ["Auto", "SBS"] }
 
 # HUD
 

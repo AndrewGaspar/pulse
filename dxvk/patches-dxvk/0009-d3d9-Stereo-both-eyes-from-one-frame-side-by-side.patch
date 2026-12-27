@@ -1,0 +1,1462 @@
+From c597eab1e3cc9408e00d30c7f9384edb4918b998 Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:42:40 -0700
+Subject: [PATCH 09/13] [d3d9] Stereo: both eyes from one frame, side by side
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_common_texture.h      |   8 +
+ src/d3d9/d3d9_device.cpp            |  89 +++-
+ src/d3d9/d3d9_device.h              |  15 +-
+ src/d3d9/d3d9_pulse.cpp             |   5 +
+ src/d3d9/d3d9_pulse.h               |  10 +-
+ src/d3d9/d3d9_stereo.cpp            | 798 ++++++++++++++++++++++++++++
+ src/d3d9/d3d9_stereo.h              | 151 ++++++
+ src/d3d9/d3d9_swapchain.cpp         |  19 +-
+ src/d3d9/meson.build                |   1 +
+ src/dxvk/dxvk_swapchain_blitter.cpp |  16 +-
+ src/dxvk/dxvk_swapchain_blitter.h   |   5 +-
+ 11 files changed, 1096 insertions(+), 21 deletions(-)
+ create mode 100644 src/d3d9/d3d9_stereo.cpp
+ create mode 100644 src/d3d9/d3d9_stereo.h
+
+diff --git a/src/d3d9/d3d9_common_texture.h b/src/d3d9/d3d9_common_texture.h
+index 6f6b592f..6c315319 100644
+--- a/src/d3d9/d3d9_common_texture.h
++++ b/src/d3d9/d3d9_common_texture.h
+@@ -71,6 +71,8 @@ namespace dxvk {
+ 
+   using D3D9SubresourceBitset = bit::bitset<caps::MaxSubresources>;
+ 
++  struct D3D9EyeTwin;
++
+   class D3D9CommonTexture {
+ 
+   public:
+@@ -367,6 +369,10 @@ namespace dxvk {
+       return m_transitionedToHazardLayout;
+     }
+ 
++    /** The right eye's copy in stereo, or null. */
++    const std::shared_ptr<D3D9EyeTwin>& EyeTwin() const { return m_eyeTwin; }
++    void SetEyeTwin(std::shared_ptr<D3D9EyeTwin> twin) { m_eyeTwin = std::move(twin); }
++
+     D3DRESOURCETYPE GetType() const {
+       return m_type;
+     }
+@@ -555,6 +561,8 @@ namespace dxvk {
+ 
+     bool                          m_transitionedToHazardLayout = false;
+ 
++    std::shared_ptr<D3D9EyeTwin>  m_eyeTwin;
++
+     D3D9ColorView                 m_sampleView;
+ 
+     D3D9SubresourceBitset         m_locked = { };
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 49348528..54bf7c48 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -470,6 +470,9 @@ namespace dxvk {
+     if (unlikely(m_pulse != nullptr))
+       m_pulse->OnReset();
+ 
++    if (unlikely(m_stereo != nullptr))
++      m_stereo->OnReset();
++
+     if (!m_d3dCompatibility.test(D3DCompatibility::D3D9Ex)) {
+       // The internal references are always cleared, regardless of whether the Reset call succeeds.
+       ResetState(pPresentationParameters);
+@@ -1274,6 +1277,9 @@ namespace dxvk {
+     if (unlikely(m_pulse != nullptr))
+       m_pulse->OnStretchRect(pSourceSurface, pDestSurface);
+ 
++    if (unlikely(m_stereo != nullptr))
++      m_stereo->OnStretchRect(pSourceSurface, pSourceRect, pDestSurface, pDestRect, Filter);
++
+     D3D9Surface* dst = static_cast<D3D9Surface*>(pDestSurface);
+     D3D9Surface* src = static_cast<D3D9Surface*>(pSourceSurface);
+ 
+@@ -1546,6 +1552,9 @@ namespace dxvk {
+     if (unlikely(dst == nullptr))
+       return D3DERR_INVALIDCALL;
+ 
++    if (unlikely(m_stereo != nullptr))
++      m_stereo->OnColorFill(pSurface, pRect, Color);
++
+     D3D9CommonTexture* dstTextureInfo = dst->GetCommonTexture();
+ 
+     if (dstTextureInfo->IsNull())
+@@ -1965,6 +1974,16 @@ namespace dxvk {
+ 
+     if (unlikely(m_pulse != nullptr))
+       m_pulse->OnClear(Flags, Color, Z);
++
++    if (unlikely(m_stereo != nullptr) && m_stereo->BeginClear()) {
++      m_stereo->SelectEye(0u);
++      HRESULT hr = Clear(Count, pRects, Flags, Color, Z, Stencil);
++      m_stereo->SelectEye(1u);
++      Clear(Count, pRects, Flags, Color, Z, Stencil);
++      m_stereo->EndDraw();
++      return hr;
++    }
++
+     BindFramebuffer();
+ 
+     // D3DCLEAR_ZBUFFER and D3DCLEAR_STENCIL are invalid flags
+@@ -2075,14 +2094,14 @@ namespace dxvk {
+       VkExtent3D         extent) {
+       // Clear depth if we need to.
+       if (depthAspectMask != 0)
+-        ClearImageView(alignment, offset, extent, m_state.depthStencil->GetDepthStencilView(true), depthAspectMask, clearValueDepth);
++        ClearImageView(alignment, offset, extent, EyeOf(m_state.depthStencil.ptr())->GetDepthStencilView(true), depthAspectMask, clearValueDepth);
+ 
+       // Clear render targets if we need to.
+       if (Flags & D3DCLEAR_TARGET) {
+         for (uint32_t rt = 0u; rt < m_state.renderTargets.size(); rt++) {
+           if (!HasRenderTargetBound(rt))
+             continue;
+-          const auto& rts = m_state.renderTargets[rt];
++          D3D9Surface* rts = EyeOf(m_state.renderTargets[rt].ptr());
+           const auto& rtv = rts->GetRenderTargetView(srgb);
+ 
+           if (likely(rtv != nullptr)) {
+@@ -3095,6 +3114,15 @@ namespace dxvk {
+     if (unlikely(!PrimitiveCount))
+       return D3D_OK;
+ 
++    if (unlikely(m_stereo != nullptr) && m_stereo->BeginDraw(PrimitiveCount)) {
++      m_stereo->SelectEye(0u);
++      HRESULT hr = DrawPrimitive(PrimitiveType, StartVertex, PrimitiveCount);
++      m_stereo->SelectEye(1u);
++      DrawPrimitive(PrimitiveType, StartVertex, PrimitiveCount);
++      m_stereo->EndDraw();
++      return hr;
++    }
++
+     PulseDrawScope pulseDraw(m_pulse.get(), { 'P', PrimitiveType, 0, 0u, 0u, StartVertex, PrimitiveCount });
+ 
+     bool dynamicSysmemVBOs = false;
+@@ -3149,6 +3177,15 @@ namespace dxvk {
+     if (unlikely(!PrimitiveCount || !NumVertices))
+       return D3D_OK;
+ 
++    if (unlikely(m_stereo != nullptr) && m_stereo->BeginDraw(PrimitiveCount)) {
++      m_stereo->SelectEye(0u);
++      HRESULT hr = DrawIndexedPrimitive(PrimitiveType, BaseVertexIndex, MinVertexIndex, NumVertices, StartIndex, PrimitiveCount);
++      m_stereo->SelectEye(1u);
++      DrawIndexedPrimitive(PrimitiveType, BaseVertexIndex, MinVertexIndex, NumVertices, StartIndex, PrimitiveCount);
++      m_stereo->EndDraw();
++      return hr;
++    }
++
+     PulseDrawScope pulseDraw(m_pulse.get(), { 'I', PrimitiveType, BaseVertexIndex, MinVertexIndex, NumVertices, StartIndex, PrimitiveCount });
+ 
+     bool dynamicSysmemVBOs = false;
+@@ -3215,6 +3252,15 @@ namespace dxvk {
+     if (unlikely(!PrimitiveCount))
+       return D3D_OK;
+ 
++    if (unlikely(m_stereo != nullptr) && m_stereo->BeginDraw(PrimitiveCount)) {
++      m_stereo->SelectEye(0u);
++      HRESULT hr = DrawPrimitiveUP(PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
++      m_stereo->SelectEye(1u);
++      DrawPrimitiveUP(PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
++      m_stereo->EndDraw();
++      return hr;
++    }
++
+     PulseDrawScope pulseDraw(m_pulse.get(), { 'U', PrimitiveType, 0, 0u, 0u, 0u, PrimitiveCount });
+ 
+     PrepareDraw(PrimitiveType, false, false);
+@@ -3271,6 +3317,15 @@ namespace dxvk {
+     if (unlikely(!PrimitiveCount || !NumVertices))
+       return D3D_OK;
+ 
++    if (unlikely(m_stereo != nullptr) && m_stereo->BeginDraw(PrimitiveCount)) {
++      m_stereo->SelectEye(0u);
++      HRESULT hr = DrawIndexedPrimitiveUP(PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
++      m_stereo->SelectEye(1u);
++      DrawIndexedPrimitiveUP(PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
++      m_stereo->EndDraw();
++      return hr;
++    }
++
+     PulseDrawScope pulseDraw(m_pulse.get(), { 'V', PrimitiveType, 0, MinVertexIndex, NumVertices, 0u, PrimitiveCount });
+ 
+     PrepareDraw(PrimitiveType, false, false);
+@@ -3620,6 +3675,11 @@ namespace dxvk {
+       m_pulse->OnShader(*ppShader, true, pFunction, bytecodeLength);
+     }
+ 
++    if (unlikely(m_stereo != nullptr)) {
++      D3D9DeviceLock lock = LockDevice();
++      m_stereo->OnShader(*ppShader, pFunction, bytecodeLength);
++    }
++
+     return D3D_OK;
+   }
+ 
+@@ -3983,6 +4043,11 @@ namespace dxvk {
+       m_pulse->OnShader(*ppShader, false, pFunction, bytecodeLength);
+     }
+ 
++    if (unlikely(m_stereo != nullptr)) {
++      D3D9DeviceLock lock = LockDevice();
++      m_stereo->OnShader(*ppShader, pFunction, bytecodeLength);
++    }
++
+     return D3D_OK;
+   }
+ 
+@@ -6135,7 +6200,7 @@ namespace dxvk {
+         copyArgs.constIntApi = m_state.vsConsts->iConsts;
+         copyArgs.constBoolApi = m_state.vsConsts->bConsts;
+       } else {
+-        copyArgs.constFloatApi = m_state.psConsts->fConsts;
++        copyArgs.constFloatApi = GetPsFloatConstants();
+         copyArgs.constIntApi = m_state.psConsts->iConsts;
+       }
+ 
+@@ -6482,7 +6547,7 @@ namespace dxvk {
+     });
+ 
+     for (uint32_t samplerIdx : bit::BitMask(m_textureSlotTracking.unresolvableHazardRT | m_textureSlotTracking.unresolvableHazardDS)) {
+-      auto tex = GetCommonTexture(m_state.textures[samplerIdx]);
++      auto tex = EyeOf(GetCommonTexture(m_state.textures[samplerIdx]));
+ 
+       if (unlikely(!tex->MarkTransitionedToHazardLayout())) {
+         // Recreate image with feedback loop usage and layout
+@@ -6808,7 +6873,7 @@ namespace dxvk {
+         // if it has been transitioned to the feedback loop layout.
+         readOnly &= !m_state.depthStencil->GetCommonTexture()->HasBeenTransitionedToHazardLayout();
+ 
+-        attachments.depth.view = m_state.depthStencil->GetDepthStencilView(!readOnly);
++        attachments.depth.view = EyeOf(m_state.depthStencil.ptr())->GetDepthStencilView(!readOnly);
+       }
+     }
+ 
+@@ -6847,7 +6912,7 @@ namespace dxvk {
+       if (hasHazard && !writtenTo)
+         continue;
+ 
+-      attachments.color[i].view = m_state.renderTargets[i]->GetRenderTargetView(srgb);
++      attachments.color[i].view = EyeOf(m_state.renderTargets[i].ptr())->GetRenderTargetView(srgb);
+     }
+ 
+     // Work out feedback loop layouts based on bound render targets
+@@ -7330,7 +7395,7 @@ namespace dxvk {
+ 
+   void D3D9DeviceEx::BindTexture(DWORD StateSampler) {
+     bool srgb = m_state.samplerStates[StateSampler][D3DSAMP_SRGBTEXTURE] & 0x1;
+-    D3D9CommonTexture* commonTex = GetCommonTexture(m_state.textures[StateSampler]);
++    D3D9CommonTexture* commonTex = EyeOf(GetCommonTexture(m_state.textures[StateSampler]));
+ 
+     EmitCs([
+       cSlot       = StateSampler,
+@@ -7938,11 +8003,17 @@ namespace dxvk {
+     m_shaderOptions.d3d9FloatEmulation = m_d3d9Options.d3d9FloatEmulation;
+     m_shaderOptions.isSWVP = CanSWVP();
+ 
+-    if (m_d3d9Options.pulse && !m_pulse)
++    // Stereo and DLAA exclude each other. The game keeps its own anti-aliasing in stereo
++    StereoSettings stereo;
++
++    if (!m_stereo && !m_pulse && D3D9Stereo::Wanted(stereo))
++      m_stereo = std::make_unique<D3D9Stereo>(this, stereo);
++
++    if (m_d3d9Options.pulse && !m_pulse && !m_stereo)
+       m_pulse = std::make_unique<D3D9Pulse>(this);
+ 
+     m_shaderOptions.forceSamplerTypeSpecConstants = m_d3d9Options.forceSamplerTypeSpecConstants;
+-    m_shaderOptions.pulse = m_d3d9Options.pulse ? 2u : 0u;
++    m_shaderOptions.pulse = m_pulse ? 2u : 0u;
+   }
+ 
+ 
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index a3db3307..00039858 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -22,6 +22,7 @@
+ #include "d3d9_interop.h"
+ #include "d3d9_shared_sync_impl.h"
+ #include "d3d9_pulse.h"
++#include "d3d9_stereo.h"
+ #include "d3d9_on_12.h"
+ 
+ #include <cstdint>
+@@ -228,6 +229,7 @@ namespace dxvk {
+     friend class D3D9ConstantBuffer;
+     friend class D3D9SharedSync;
+     friend class D3D9Pulse;
++    friend class D3D9Stereo;
+     friend class PulseLink;
+     friend class D3D9UserDefinedAnnotation;
+     friend class DxvkLegacyD3DDeviceBridge;
+@@ -1695,11 +1697,22 @@ namespace dxvk {
+     Direct3DState9                  m_state;
+ 
+     std::unique_ptr<D3D9Pulse>      m_pulse;
++    std::unique_ptr<D3D9Stereo>     m_stereo;
+ 
+     const Vector4* GetVsFloatConstants() const {
+-      const Vector4* own = m_pulse != nullptr ? m_pulse->VsConstants() : nullptr;
++      const Vector4* own = m_stereo != nullptr ? m_stereo->VsConstants() : m_pulse != nullptr ? m_pulse->VsConstants() : nullptr;
+       return own ? own : m_state.vsConsts->fConsts;
+     }
++
++    template<typename T>
++    T* EyeOf(T* pObject) const {
++      return unlikely(m_stereo != nullptr) ? m_stereo->Eye(pObject) : pObject;
++    }
++
++    const Vector4* GetPsFloatConstants() const {
++      const Vector4* own = m_stereo != nullptr ? m_stereo->PsConstants() : nullptr;
++      return own ? own : m_state.psConsts->fConsts;
++    }
+     D3D9PushData                    m_pushData = {};
+     D3D9SpecData                    m_specData = {};
+ 
+diff --git a/src/d3d9/d3d9_pulse.cpp b/src/d3d9/d3d9_pulse.cpp
+index 086eb825..987d5dd3 100644
+--- a/src/d3d9/d3d9_pulse.cpp
++++ b/src/d3d9/d3d9_pulse.cpp
+@@ -166,6 +166,11 @@ namespace dxvk {
+             if (name == "isUseInstancing")      info.instanceBool = reg;
+           } else if (set == 2u) {
+             info.floatEnd = std::max<uint16_t>(info.floatEnd, reg + regs);
++            if (name == "wvpMatrix")            info.hudWvp = reg;
++            if (name == "ScreenLightPos" || name == "lightSource") info.lightPos = reg;
++            if (name == "g_mViewSphere")        info.viewSphere = reg;
++            if (name == "g_vProjectionParam")   info.projection = reg;
++            if (name == "s_vignettingValue")    info.grade = true;
+             if (name == "FarLimit")             info.farLimit = reg;
+             if (name == "ScaleBias")            info.scaleBias = reg;
+             if (name == "worldMatrix")          info.world = reg;
+diff --git a/src/d3d9/d3d9_pulse.h b/src/d3d9/d3d9_pulse.h
+index f906fba4..c9192a33 100644
+--- a/src/d3d9/d3d9_pulse.h
++++ b/src/d3d9/d3d9_pulse.h
+@@ -41,6 +41,9 @@ namespace dxvk {
+     int16_t jointCount = 0;
+     int16_t skinBool = -1, instanceBool = -1;
+     int16_t farLimit = -1, scaleBias = -1, depthSampler = -1;   // all three: the end of depth of field
++    int16_t hudWvp = -1;                                        // wvpMatrix: HUD and menus
++    int16_t lightPos = -1, viewSphere = -1, projection = -1;    // sun shafts; blob shadows
++    bool    grade = false;      // the last full-screen pass before the HUD
+     uint16_t floatEnd = 0u;     // one past the last float constant that is declared
+     std::string names;          // for the recorder only
+ 
+@@ -136,6 +139,11 @@ namespace dxvk {
+     void OnSetRenderTarget(DWORD index);
+     void OnReset();
+ 
++    /** Leaves the picture alone for good: the game keeps its own anti-aliasing. */
++    void Disable() { m_decided = m_passive = true; }
++
++    static void ParseConstants(PulseShaderInfo& info, const DWORD* pCode, size_t size);
++
+     /** Called before a target is made. True if it needs no multisampling. */
+     bool OnCreateTarget(UINT width, UINT height, D3DFORMAT format, D3DMULTISAMPLE_TYPE multiSample);
+ 
+@@ -251,8 +259,6 @@ namespace dxvk {
+     void DumpShader(const void* pShader, bool isVertex);
+     std::string Describe(IDirect3DSurface9* pSurface) const;
+ 
+-    static void ParseConstants(PulseShaderInfo& info, const DWORD* pCode, size_t size);
+-
+   };
+ 
+   /** Runs a draw between BeginDraw and EndDraw. */
+diff --git a/src/d3d9/d3d9_stereo.cpp b/src/d3d9/d3d9_stereo.cpp
+new file mode 100644
+index 00000000..9b5a33a5
+--- /dev/null
++++ b/src/d3d9/d3d9_stereo.cpp
+@@ -0,0 +1,798 @@
++#include "d3d9_stereo.h"
++
++#include "d3d9_device.h"
++#include "d3d9_initializer.h"
++#include "d3d9_surface.h"
++#include "d3d9_swapchain.h"
++#include "d3d9_texture.h"
++
++#include "../util/util_env.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++namespace dxvk {
++
++  namespace {
++
++    using Mat = std::array<double, 16>;
++
++    float Length(float a, float b, float c) {
++      return std::sqrt(a * a + b * b + c * c);
++    }
++
++    bool Parallel(const float* m, uint32_t a, uint32_t b, uint32_t step) {
++      float la = Length(m[a], m[a + step], m[a + 2 * step]), lb = Length(m[b], m[b + step], m[b + 2 * step]);
++      return la > 1e-6f && lb > 1e-6f
++        && std::abs(m[a] * m[b] + m[a + step] * m[b + step] + m[a + 2 * step] * m[b + 2 * step]) > 0.9999f * la * lb;
++    }
++
++    // 1: the x of a clip position is v * (m0, m4, m8, m12). 2: it is v * (m0, m1, m2, m3). 0: no perspective
++    int32_t FindLayout(const float* m) {
++      if (Length(m[3], m[7], m[11]) > 1e-5f && Parallel(m, 2, 3, 4)) return 1;
++      if (Length(m[12], m[13], m[14]) > 1e-5f && Parallel(m, 8, 12, 1)) return 2;
++      return 0;
++    }
++
++    Mat Load(const Vector4* p) {
++      Mat m;
++      for (uint32_t i = 0; i < 16; i++) m[i] = reinterpret_cast<const float*>(p)[i];
++      return m;
++    }
++
++    // World and view only move and turn (and scale): the last column is 0, 0, 0, 1
++    bool InvertAffine(const Mat& m, Mat& r) {
++      double c00 = m[5] * m[10] - m[6] * m[9], c01 = m[6] * m[8] - m[4] * m[10], c02 = m[4] * m[9] - m[5] * m[8];
++      double det = m[0] * c00 + m[1] * c01 + m[2] * c02;
++      if (std::abs(det) < 1e-18) return false;
++      r = { c00 / det, (m[2] * m[9] - m[1] * m[10]) / det, (m[1] * m[6] - m[2] * m[5]) / det, 0.0,
++            c01 / det, (m[0] * m[10] - m[2] * m[8]) / det, (m[2] * m[4] - m[0] * m[6]) / det, 0.0,
++            c02 / det, (m[1] * m[8] - m[0] * m[9]) / det, (m[0] * m[5] - m[1] * m[4]) / det, 0.0, 0.0, 0.0, 0.0, 1.0 };
++      for (uint32_t i = 0; i < 3; i++)
++        r[12 + i] = -(m[12] * r[i] + m[13] * r[4 + i] + m[14] * r[8 + i]);
++      return true;
++    }
++
++    Mat Mul(const Mat& a, const Mat& b) {
++      Mat r = { };
++      for (uint32_t i = 0; i < 4; i++)
++        for (uint32_t j = 0; j < 4; j++)
++          for (uint32_t k = 0; k < 4; k++)
++            r[4 * i + j] += a[4 * i + k] * b[4 * k + j];
++      return r;
++    }
++
++    uint64_t FileTime(const char* path) {
++      WIN32_FILE_ATTRIBUTE_DATA d = { };
++      if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return 0u;
++      return (uint64_t(d.ftLastWriteTime.dwHighDateTime) << 32u) | d.ftLastWriteTime.dwLowDateTime;
++    }
++
++    std::string Lower(std::string s) {
++      size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
++      s = a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
++      for (auto& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++      return s;
++    }
++
++    constexpr uint32_t SmallWidth = 96u, SmallHeight = 54u;
++
++  }
++
++
++  bool D3D9Stereo::Read(StereoSettings& settings) {
++    FILE* f = std::fopen("pulse.ini", "r");
++    if (!f) return false;
++
++    StereoSettings s;
++    bool inside = false;
++    char line[512];
++
++    while (std::fgets(line, sizeof(line), f)) {
++      std::string t = Lower(line);
++      if (t.empty() || t[0] == ';' || t[0] == '#') continue;
++      if (t[0] == '[') { inside = t == "[stereo]"; continue; }
++      size_t eq = t.find('=');
++      if (!inside || eq == std::string::npos) continue;
++      std::string key = Lower(t.substr(0, eq)), value = Lower(t.substr(eq + 1));
++
++      if (key == "mode") {
++        s.mode = value == "auto" ? StereoSettings::Mode::Auto : value == "sbs" ? StereoSettings::Mode::Sbs : StereoSettings::Mode::Off;
++        continue;
++      }
++      if (key == "output") {
++        s.output = value == "sbs" ? StereoSettings::Output::Full : value == "hsbs" ? StereoSettings::Output::Half : StereoSettings::Output::Auto;
++        continue;
++      }
++      if (key == "swapeyes") { s.swapEyes = value == "on"; continue; }
++
++      char* end = nullptr;
++      float n = std::strtof(value.c_str(), &end);
++      if (value == "off" || value == "parallel") n = 0.0f;
++      else if (end == value.c_str() || !std::isfinite(n)) continue;
++
++      if (key == "separation")  s.separation  = std::clamp(n, 0.0f, 100.0f);
++      if (key == "convergence") s.convergence = n <= 0.0f ? 0.0f : std::clamp(n, 0.5f, 50.0f);
++      if (key == "neardepth")   s.nearDepth   = std::clamp(n, 0.0f, 300.0f);
++      if (key == "limitnear")   s.limitNear   = std::clamp(n, 0.0f, 20.0f);
++      if (key == "limitfar")    s.limitFar    = std::clamp(n, 0.0f, 10.0f);
++      if (key == "huddepth")    s.hudDepth    = std::clamp(n, -3.0f, 5.0f);
++    }
++
++    std::fclose(f);
++    settings = s;
++    return true;
++  }
++
++
++  static bool SideBySideDisplay() {
++    return env::getEnvVar("QUIVER_DISPLAY_STEREO") == "sbs";
++  }
++
++
++  bool D3D9Stereo::Wanted(StereoSettings& settings) {
++    return Read(settings) && (settings.mode == StereoSettings::Mode::Sbs
++      || (settings.mode == StereoSettings::Mode::Auto && SideBySideDisplay()));
++  }
++
++
++  D3D9Stereo::D3D9Stereo(D3D9DeviceEx* pDevice, const StereoSettings& settings)
++  : m_device(pDevice), m_set(settings), m_display(SideBySideDisplay()),
++    m_full(settings.output == StereoSettings::Output::Full || (settings.output == StereoSettings::Output::Auto && m_display)), m_on(true), m_fileTime(FileTime("pulse.ini")) {
++    Logger::info(str::format("Pulse: stereo, side by side", m_display ? " (QUIVER_DISPLAY_STEREO=sbs)" : "",
++      ", ", m_set.separation, " mm, ", m_set.convergence, " m, near ", m_set.nearDepth, "%"));
++    if (m_device->m_d3d9Options.pulseTest)
++      m_log = std::fopen("pulse_stereo.log", "w");
++  }
++
++
++  D3D9Stereo::~D3D9Stereo() {
++    if (m_log) std::fclose(m_log);
++    if (m_dumpLog) std::fclose(m_dumpLog);
++  }
++
++
++  void D3D9Stereo::OnShader(const void* pShader, const DWORD* pCode, size_t size) {
++    PulseShaderInfo info = { };
++    D3D9Pulse::ParseConstants(info, pCode, size);
++    info.names.clear();
++    info.hash = 0xcbf29ce484222325ull;
++    for (size_t i = 0; i < size; i++)
++      info.hash = (info.hash ^ reinterpret_cast<const uint8_t*>(pCode)[i]) * 0x100000001b3ull;
++    m_shaders[pShader] = std::move(info);
++  }
++
++
++  void D3D9Stereo::OnReset() {
++    // The copies go with their originals, which the application has to release
++    m_small = nullptr;
++    m_readings = { };
++    m_depth = nullptr;
++    m_eye = 0u;
++    m_haveView = m_haveLastView = false;
++  }
++
++
++  bool D3D9Stereo::IsShared(const D3D9CommonTexture* pTexture) const {
++    // Shadow maps are seen from the light, and are the same for both eyes
++    const auto* d = pTexture->Desc();
++    return (d->Width == d->Height && d->Width >= 512u)
++        || pTexture->GetType() == D3DRTYPE_CUBETEXTURE
++        || !(d->Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL))
++        || d->Pool != D3DPOOL_DEFAULT || pTexture->IsNull();
++  }
++
++
++  bool D3D9Stereo::EnsureTwin(D3D9Surface* pSurface) {
++    if (!pSurface)
++      return false;
++
++    auto tex = pSurface->GetCommonTexture();
++
++    if (const auto& old = tex->EyeTwin(); likely(old != nullptr)) {
++      if (unlikely(old->generation != m_generation)) {
++        old->generation = m_generation;
++        FillTwin(pSurface, *old);
++      }
++      return true;
++    }
++
++    if (IsShared(tex))
++      return false;
++
++    D3D9_COMMON_TEXTURE_DESC desc = *tex->Desc();
++    bool ex = m_device->IsD3DCompatibile(D3DCompatibility::D3D9Ex);
++    auto twin = std::make_shared<D3D9EyeTwin>();
++    twin->generation = m_generation;
++
++    try {
++      if (tex->GetType() == D3DRTYPE_TEXTURE) {
++        twin->texture = new D3D9Texture2D(m_device, &desc, ex, nullptr, nullptr);
++        m_device->m_initializer->InitTexture(twin->texture->GetCommonTexture());
++      } else {
++        desc.IsAttachmentOnly = FALSE;
++        twin->surface = new D3D9Surface(m_device, &desc, ex, nullptr, nullptr, nullptr);
++        m_device->m_initializer->InitTexture(twin->surface->GetCommonTexture());
++      }
++    } catch (const DxvkError& e) {
++      Logger::err(str::format("Pulse: no second eye for a target of ", desc.Width, "x", desc.Height, ": ", e.message()));
++      return false;
++    }
++
++    tex->SetEyeTwin(twin);
++
++    FillTwin(pSurface, *twin);
++
++    if (m_log) {
++      std::fprintf(m_log, "%u twin %ux%u format %u samples %u%s\n", m_frame, desc.Width, desc.Height,
++        uint32_t(desc.Format), uint32_t(desc.MultiSample), desc.Usage & D3DUSAGE_DEPTHSTENCIL ? " depth" : "");
++      std::fflush(m_log);
++    }
++
++    return true;
++  }
++
++
++  void D3D9Stereo::FillTwin(D3D9Surface* pSurface, const D3D9EyeTwin& twin) {
++    const auto& desc = *pSurface->GetCommonTexture()->Desc();
++
++    // What is in it already may still be used. Depth is always cleared first
++    if (!(desc.Usage & D3DUSAGE_DEPTHSTENCIL)) {
++      bool busy = std::exchange(m_busy, true);
++      Com<IDirect3DTexture9> parent;
++
++      if (twin.texture != nullptr)
++        pSurface->GetContainer(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&parent));
++
++      for (uint32_t i = 0; i < (parent != nullptr ? desc.MipLevels : 1u); i++) {
++        D3D9Surface* to = twin.texture != nullptr ? twin.texture->GetSubresource(parent != nullptr ? i : pSurface->GetSubresource()) : twin.surface.ptr();
++        D3D9Surface* from = parent != nullptr ? static_cast<D3D9Texture2D*>(parent.ptr())->GetSubresource(i) : pSurface;
++        m_device->StretchRect(from, nullptr, to, nullptr, D3DTEXF_NONE);
++      }
++
++      m_busy = busy;
++    }
++
++    // It may be bound right now, for the other eye
++    m_device->m_textureSlotTracking.textureDirty = ~0u;
++    m_device->m_dirty.set(D3D9DeviceDirtyFlag::Framebuffer);
++  }
++
++
++  D3D9Surface* D3D9Stereo::Eye(D3D9Surface* pSurface) const {
++    if (!m_eye || !pSurface)
++      return pSurface;
++    const auto& twin = pSurface->GetCommonTexture()->EyeTwin();
++    if (!twin || twin->generation != m_generation)
++      return pSurface;
++    return twin->texture != nullptr ? twin->texture->GetSubresource(pSurface->GetSubresource()) : twin->surface.ptr();
++  }
++
++
++  D3D9CommonTexture* D3D9Stereo::Eye(D3D9CommonTexture* pTexture) const {
++    if (!m_eye || !pTexture || !pTexture->EyeTwin() || pTexture->EyeTwin()->generation != m_generation)
++      return pTexture;
++    const auto& twin = pTexture->EyeTwin();
++    return twin->texture != nullptr ? twin->texture->GetCommonTexture() : twin->surface->GetCommonTexture();
++  }
++
++
++  void D3D9Stereo::SetEye(uint32_t eye) {
++    if (m_eye == eye)
++      return;
++
++    m_eye = eye;
++    m_device->m_dirty.set(D3D9DeviceDirtyFlag::Framebuffer);
++
++    for (uint32_t i : bit::BitMask(m_device->m_textureSlotTracking.bound)) {
++      auto tex = GetCommonTexture(m_device->m_state.textures[i]);
++      if (tex && tex->EyeTwin())
++        m_device->m_textureSlotTracking.textureDirty |= 1u << i;
++    }
++  }
++
++
++  D3D9Stereo::Shift D3D9Stereo::GetShift(float p00) const {
++    // As a part of the picture's width, a thing at distance w stands b / w - a in front of the screen
++    float e = m_set.separation / 1000.0f, zc = m_set.convergence;
++    float a = zc > 0.0f ? p00 * e / zc : 0.0f;
++
++    if (m_set.limitFar > 0.0f)
++      a = std::min(a, m_set.limitFar / 100.0f);
++
++    // More or less depth for near things with the horizon in its place: like more or less separation,
++    // with the screen's distance changed in step
++    float b = (zc > 0.0f ? a * zc : p00 * e) * m_set.nearDepth / 100.0f;
++
++    if (m_set.limitNear > 0.0f && m_nearest > 0.0f)
++      b = std::min(b, (m_set.limitNear / 100.0f + a) * m_nearest);
++
++    return { a, b, p00 > 0.0f ? b / p00 : 0.0f };
++  }
++
++
++  void D3D9Stereo::FindCamera(const float* m) {
++    const auto& c = m_device->m_state.vsConsts->fConsts;
++
++    // z / w = ratio + near / w
++    double ww = 0.0, zw = 0.0;
++    for (uint32_t i = 0; i < 3; i++) {
++      double z = m_layout == 1 ? m[4 * i + 2] : m[8 + i], w = m_layout == 1 ? m[4 * i + 3] : m[12 + i];
++      ww += w * w; zw += z * w;
++    }
++    m_farRatio = zw / ww;
++    m_nearZ = m_layout == 1 ? m[14] - m_farRatio * m[15] : m[11] - m_farRatio * m[15];
++    m_mainP00 = m_p00;
++
++    Mat inverse;
++    if (InvertAffine(Load(&c[m_vs->world]), inverse)) {
++      m_view = Mul(inverse, Load(&c[m_vs->worldView]));
++      m_haveView = true;
++      FindCut();
++    }
++  }
++
++
++  void D3D9Stereo::FindCut() {
++    bool cut = !m_haveLastView;
++
++    if (!cut) {
++      Mat a, b;
++      if (InvertAffine(m_lastView, a) && InvertAffine(m_view, b)) {
++        double distance = 0.0, turn = 0.0;
++        for (uint32_t i = 0; i < 3; i++) {
++          distance += std::pow(a[12 + i] - b[12 + i], 2.0);
++          for (uint32_t j = 0; j < 3; j++)
++            turn += std::pow(a[4 * i + j] - b[4 * i + j], 2.0);
++        }
++        // The game's own camera stays under 30 units and 200 degrees per second
++        double degrees = 2.0 * std::asin(std::min(std::sqrt(turn / 8.0), 1.0)) * 57.29577951;
++        cut = std::sqrt(distance) > 0.5 + 60.0 * m_frameTime || degrees > 3.0 + 400.0 * m_frameTime;
++      }
++    }
++
++    if (cut) {
++      m_cutFrame = m_frame;
++      if (m_log) std::fprintf(m_log, "%u cut p00 %.3f\n", m_frame, m_mainP00);
++    }
++  }
++
++
++  void D3D9Stereo::FindMatrices() {
++    auto& state = m_device->m_state;
++    auto vs = state.vertexShader.ptr();
++    auto ps = state.pixelShader.ptr();
++    auto v = vs ? m_shaders.find(vs) : m_shaders.end();
++    auto p = ps ? m_shaders.find(ps) : m_shaders.end();
++    m_vs = v == m_shaders.end() ? nullptr : &v->second;
++    m_ps = p == m_shaders.end() ? nullptr : &p->second;
++    m_matrixCount = 0u;
++
++    m_patchPs = m_ps && (m_ps->lightPos >= 0 || (m_ps->viewSphere >= 0 && m_ps->projection >= 0)) && !m_finished;
++
++    if (!m_vs)
++      return;
++
++    const auto* c = reinterpret_cast<const float*>(state.vsConsts->fConsts);
++    auto rt = state.renderTargets[0].ptr();
++    bool depth = rt && rt->GetCommonTexture()->Desc()->Format == D3D9Format::R32F && m_vs->kind == PulseVsKind::Scene;
++
++    // The last frames of a cutscene's shot come without a Present, so the next one starts here
++    if (depth && m_finished) {
++      m_finished = false;
++      m_haveLastView = m_haveView; m_lastView = m_view; m_haveView = false;
++      m_frame++;
++    }
++
++    if (!m_finished) {
++      for (int32_t reg : { m_vs->wvp, m_vs->decalWvp, m_vs->viewProj }) {
++        if (reg < 0 || reg > 252)
++          continue;
++
++        const float* m = &c[4 * reg];
++        int32_t layout = FindLayout(m);
++        if (!layout)
++          continue;
++
++        m_layout = layout;
++        float x = layout == 1 ? Length(m[0], m[4], m[8]) : Length(m[0], m[1], m[2]);
++        float y = layout == 1 ? Length(m[1], m[5], m[9]) : Length(m[4], m[5], m[6]);
++        float w = layout == 1 ? Length(m[3], m[7], m[11]) : Length(m[12], m[13], m[14]);
++        float aspect = state.viewport.Height ? float(state.viewport.Width) / float(state.viewport.Height) : 1.0f;
++
++        // An object that isn't stretched shows the camera's own scale
++        if (std::abs(y / x / aspect - 1.0f) < 0.01f || m_p00 <= 0.0f)
++          m_p00 = x / w;
++
++        auto& e = m_matrices[m_matrixCount++];
++        e.reg = reg; e.hud = false; e.p00 = m_p00;
++        std::memcpy(e.value, m, sizeof(e.value));
++
++        if (depth && reg == m_vs->wvp) {
++          m_depth = rt;
++          if (!m_haveView && m_vs->world >= 0 && m_vs->worldView >= 0)
++            FindCamera(m);
++        }
++      }
++    }
++
++    if (m_vs->hudWvp >= 0 && m_vs->hudWvp <= 252 && m_set.hudDepth != 0.0f && !m_matrixCount) {
++      auto& e = m_matrices[m_matrixCount++];
++      e.reg = m_vs->hudWvp; e.hud = true; e.p00 = 0.0f;
++      std::memcpy(e.value, &c[4 * e.reg], sizeof(e.value));
++    }
++  }
++
++
++  bool D3D9Stereo::BeginDraw(UINT primCount) {
++    if (!m_on || m_busy)
++      return false;
++
++    auto& state = m_device->m_state;
++    auto rt = state.renderTargets[0].ptr();
++    auto main = rt && !rt->IsNull() ? rt : state.depthStencil.ptr();
++
++    if (!EnsureTwin(main)) {
++      SetEye(0u);
++      m_single++;
++      return false;
++    }
++
++    for (uint32_t i = 1; i < state.renderTargets.size(); i++)
++      EnsureTwin(state.renderTargets[i].ptr());
++    if (state.depthStencil.ptr() != main)
++      EnsureTwin(state.depthStencil.ptr());
++
++    FindMatrices();
++
++    m_split++;
++    m_patched += m_matrixCount != 0u;
++
++    if (unlikely(m_dumpLog != nullptr)) {
++      const auto& rs = state.renderStates;
++      auto d = main->GetCommonTexture()->Desc();
++      std::fprintf(m_dumpLog, "D vs=%016llx ps=%016llx kind=%u rt=%ux%u:%u:%u prims=%u z=%lu/%lu ab=%lu matrices=%u hud=%d light=%d sphere=%d grade=%d done=%d p00=%.4f vp=%lu,%lu,%lu,%lu hw=%d",
++        (unsigned long long)(m_vs ? m_vs->hash : 0u), (unsigned long long)(m_ps ? m_ps->hash : 0u), m_vs ? uint32_t(m_vs->kind) : 9u,
++        d->Width, d->Height, uint32_t(d->Format), uint32_t(d->MultiSample), primCount, rs[D3DRS_ZENABLE], rs[D3DRS_ZWRITEENABLE], rs[D3DRS_ALPHABLENDENABLE],
++        m_matrixCount, m_matrixCount && m_matrices[0].hud, m_ps ? m_ps->lightPos : -1, m_ps ? m_ps->viewSphere : -1, m_ps && m_ps->grade, m_finished, m_p00,
++        state.viewport.X, state.viewport.Y, state.viewport.Width, state.viewport.Height, m_vs ? m_vs->hudWvp : -1);
++      if (m_vs && m_vs->hudWvp >= 0) {
++        auto f = reinterpret_cast<const float*>(&state.vsConsts->fConsts[m_vs->hudWvp]);
++        std::fprintf(m_dumpLog, " m=");
++        for (uint32_t i = 0; i < 16; i++) std::fprintf(m_dumpLog, "%s%.4g", i ? "," : "", f[i]);
++      }
++      std::fprintf(m_dumpLog, "\n");
++    }
++
++    m_first = m_eye;
++    m_busy = true;
++    return true;
++  }
++
++
++  bool D3D9Stereo::BeginClear() {
++    if (!m_on || m_busy)
++      return false;
++
++    auto& state = m_device->m_state;
++    bool twin = false;
++    for (uint32_t i = 0; i < state.renderTargets.size(); i++)
++      twin |= EnsureTwin(state.renderTargets[i].ptr());
++    twin |= EnsureTwin(state.depthStencil.ptr());
++
++    if (!twin) {
++      SetEye(0u);
++      return false;
++    }
++
++    m_matrixCount = 0u;
++    m_patchPs = false;
++    m_ps = nullptr;
++    m_first = m_eye;
++    m_busy = true;
++    return true;
++  }
++
++
++  void D3D9Stereo::SelectEye(uint32_t nth) {
++    uint32_t eye = m_first ^ nth;
++    SetEye(eye);
++    if (m_matrixCount || m_patchPs)
++      Patch(eye);
++  }
++
++
++  void D3D9Stereo::Patch(uint32_t eye) {
++    auto& state = m_device->m_state;
++    float s = eye ? 1.0f : -1.0f;
++
++    if (m_matrixCount) {
++      const uint32_t count = std::clamp<uint32_t>(m_vs->floatEnd, 1u, 256u);
++      m_vsData.resize(caps::MaxFloatConstantsSoftware);
++      std::memcpy(m_vsData.data(), state.vsConsts->fConsts, count * sizeof(Vector4));
++
++      for (uint32_t i = 0; i < m_matrixCount; i++) {
++        const auto& e = m_matrices[i];
++        auto out = reinterpret_cast<float*>(&m_vsData[e.reg]);
++
++        // Of the clip position only x changes: x' = x + s * (a * w - b)
++        Shift t = e.hud ? Shift { -m_set.hudDepth / 100.0f, 0.0f, 0.0f } : GetShift(e.p00);
++
++        if (m_layout == 1) {
++          for (uint32_t k = 0; k < 4; k++) out[4 * k] += s * t.a * e.value[4 * k + 3];
++          out[12] -= s * t.b;
++        } else {
++          for (uint32_t k = 0; k < 4; k++) out[k] += s * t.a * e.value[12 + k];
++          out[3] -= s * t.b;
++        }
++      }
++
++      if (!m_matrices[0].hud && m_vs->viewIT >= 0 && m_vs->viewIT <= 252) {
++        // Where the eye is, for reflections and highlights
++        auto out = reinterpret_cast<float*>(&m_vsData[m_vs->viewIT]);
++        auto in = reinterpret_cast<const float*>(&state.vsConsts->fConsts[m_vs->viewIT]);
++        float move = GetShift(m_matrices[0].p00).eye;
++        for (uint32_t i = 0; i < 3; i++) out[4 * i + 3] += s * move * in[4 * i];
++      }
++
++      m_vsConstants = m_vsData.data();
++      m_device->m_consts[uint32_t(D3D9ShaderType::VertexShader)].dirty = true;
++    }
++
++    if (m_patchPs) {
++      // Full-screen passes that have their own idea of the camera
++      const auto* c = state.psConsts->fConsts;
++      m_psData.assign(c, c + caps::MaxSM3FloatConstantsPS);
++      Shift t = GetShift(m_p00);
++
++      if (m_ps->lightPos >= 0)
++        m_psData[m_ps->lightPos].x += s * t.a * 0.5f;
++
++      if (m_ps->viewSphere >= 0 && m_ps->projection >= 0) {
++        // Position in the world from screen position and depth
++        float z = c[m_ps->projection].z;
++        float slope = z != 0.0f && m_p00 > 0.0f ? t.a / m_p00 / z : 0.0f;
++        for (uint32_t i = 0; i < 4; i++) {
++          float x = reinterpret_cast<const float*>(&c[m_ps->viewSphere])[i];
++          reinterpret_cast<float*>(&m_psData[m_ps->viewSphere + 2])[i] -= s * slope * x;
++          reinterpret_cast<float*>(&m_psData[m_ps->viewSphere + 3])[i] += s * t.eye * x;
++        }
++      }
++
++      m_psConstants = m_psData.data();
++      m_device->m_consts[uint32_t(D3D9ShaderType::PixelShader)].dirty = true;
++    }
++  }
++
++
++  void D3D9Stereo::EndDraw() {
++    m_busy = false;
++
++    if (m_vsConstants) {
++      m_vsConstants = nullptr;
++      m_device->m_consts[uint32_t(D3D9ShaderType::VertexShader)].dirty = true;
++    }
++
++    if (m_psConstants) {
++      m_psConstants = nullptr;
++      m_device->m_consts[uint32_t(D3D9ShaderType::PixelShader)].dirty = true;
++    }
++
++    if (m_ps && m_ps->grade)
++      m_finished = true;
++  }
++
++
++  void D3D9Stereo::OnStretchRect(IDirect3DSurface9* pSrc, const RECT* pSrcRect, IDirect3DSurface9* pDst, const RECT* pDstRect, D3DTEXTUREFILTERTYPE filter) {
++    if (!m_on || m_busy || !pSrc || !pDst)
++      return;
++
++    auto src = static_cast<D3D9Surface*>(pSrc), dst = static_cast<D3D9Surface*>(pDst);
++
++    if (!src->GetCommonTexture()->EyeTwin() && !dst->GetCommonTexture()->EyeTwin())
++      return;
++
++    if (!EnsureTwin(dst))
++      return;
++
++    uint32_t eye = std::exchange(m_eye, 1u);
++    D3D9Surface* from = Eye(src);
++    D3D9Surface* to = Eye(dst);
++    m_eye = eye;
++
++    m_busy = true;
++    m_device->StretchRect(from, pSrcRect, to, pDstRect, filter);
++    m_busy = false;
++  }
++
++
++  void D3D9Stereo::OnColorFill(IDirect3DSurface9* pDst, const RECT* pRect, D3DCOLOR color) {
++    if (!m_on || m_busy || !pDst || !static_cast<D3D9Surface*>(pDst)->GetCommonTexture()->EyeTwin())
++      return;
++
++    uint32_t eye = std::exchange(m_eye, 1u);
++    D3D9Surface* to = Eye(static_cast<D3D9Surface*>(pDst));
++    m_eye = eye;
++
++    m_busy = true;
++    m_device->ColorFill(to, pRect, color);
++    m_busy = false;
++  }
++
++
++  void D3D9Stereo::ReadNearest(IDirect3DSwapChain9* pChain) {
++    // Take what is ready
++    for (auto& r : m_readings) {
++      D3DLOCKED_RECT rect = { };
++
++      if (!r.pending || FAILED(r.surface->LockRect(&rect, nullptr, D3DLOCK_READONLY | D3DLOCK_DONOTWAIT)))
++        continue;
++
++      // The nearest things in the middle of the picture, without a few stray pixels
++      std::vector<float> values;
++      values.reserve(SmallWidth * SmallHeight);
++
++      for (uint32_t y = SmallHeight / 12u; y < SmallHeight - SmallHeight / 12u; y++) {
++        auto line = reinterpret_cast<const float*>(reinterpret_cast<const char*>(rect.pBits) + y * rect.Pitch);
++        for (uint32_t x = SmallWidth / 8u; x < SmallWidth - SmallWidth / 8u; x++)
++          values.push_back(line[x]);
++      }
++
++      r.surface->UnlockRect();
++      r.pending = false;
++
++      auto nth = values.begin() + values.size() / 50u;
++      std::nth_element(values.begin(), nth, values.end());
++      double d = double(*nth) - r.farRatio;
++      float nearest = d != 0.0 ? float(r.nearZ / d) : 0.0f;
++
++      if (!(nearest > 0.01f) || !std::isfinite(nearest))
++        nearest = 1000.0f;
++
++      if (int32_t(r.frame - m_nearestFrame) <= 0)
++        continue;
++
++      // Within a shot go there slowly, after a cut at once
++      if (m_nearest <= 0.0f || int32_t(m_nearestFrame - m_cutFrame) < 0) {
++        m_nearest = r.frame >= m_cutFrame ? nearest : m_nearest;
++      } else {
++        float k = float(1.0 - std::exp(-double(r.frame - m_nearestFrame) * m_frameTime / 0.15));
++        m_nearest = 1.0f / (1.0f / m_nearest + (1.0f / nearest - 1.0f / m_nearest) * k);
++      }
++
++      m_nearestFrame = r.frame;
++
++      if (m_log && !(m_frame % 30u))
++        std::fprintf(m_log, "%u nearest %.3f eased %.3f p00 %.3f\n", m_frame, nearest, m_nearest, m_mainP00);
++    }
++
++    if (m_depth == nullptr || !m_haveView)
++      return;
++
++    auto& r = m_readings[m_frame % m_readings.size()];
++    if (r.pending)
++      return;
++
++    if (m_small == nullptr && FAILED(m_device->CreateRenderTarget(SmallWidth, SmallHeight, D3DFMT_R32F, D3DMULTISAMPLE_NONE, 0, FALSE, &m_small, nullptr)))
++      return;
++
++    if (r.surface == nullptr && FAILED(m_device->CreateOffscreenPlainSurface(SmallWidth, SmallHeight, D3DFMT_R32F, D3DPOOL_SYSTEMMEM, &r.surface, nullptr)))
++      return;
++
++    if (FAILED(m_device->StretchRect(m_depth.ptr(), nullptr, m_small.ptr(), nullptr, D3DTEXF_POINT))
++     || FAILED(m_device->GetRenderTargetData(m_small.ptr(), r.surface.ptr())))
++      return;
++
++    r.pending = true;
++    r.frame = m_frame;
++    r.nearZ = m_nearZ;
++    r.farRatio = m_farRatio;
++  }
++
++
++  bool D3D9Stereo::OnPresent(IDirect3DSwapChain9* pChain, D3D9Surface* pBackBuffer, std::array<Rc<DxvkImageView>, 2>& views) {
++    auto now = dxvk::high_resolution_clock::now();
++    m_frameTime = std::clamp(std::chrono::duration<double>(now - m_presentTime).count(), 0.0, 0.1);
++    m_presentTime = now;
++
++    bool shown = m_on && EnsureTwin(pBackBuffer);
++
++    // Turned off on a screen that takes two pictures: the same one for both eyes
++    if (!shown && m_full)
++      views[0] = views[1] = pBackBuffer->GetCommonTexture()->GetSampleView(false);
++
++    if (shown) {
++      m_busy = true;
++      ReadNearest(pChain);
++
++      if (unlikely(m_dumpLog != nullptr)) {
++        Shift t = GetShift(m_mainP00);
++        std::fprintf(m_dumpLog, "F frame=%u p00=%.6f a=%.6f b=%.6f eye=%.6f nearest=%.4f nearz=%.6f ratio=%.8f cut=%u\n", m_frame, m_mainP00, t.a, t.b, t.eye, m_nearest, m_nearZ, m_farRatio, m_cutFrame);
++        std::fclose(m_dumpLog);
++        m_dumpLog = nullptr;
++
++        uint32_t eye = std::exchange(m_eye, 0u);
++        for (uint32_t i = 0; i < 2; i++) {
++          m_eye = i;
++          Save(i ? "R" : "L", Eye(pBackBuffer));
++          if (m_depth != nullptr) Save(i ? "ZR" : "ZL", Eye(m_depth.ptr()));
++        }
++        m_eye = eye;
++
++        if (FILE* f = std::fopen(("stereo_" + m_dump + "_done.txt").c_str(), "w"))
++          std::fclose(f);
++      }
++
++      m_busy = false;
++      m_eye = 1u;
++      views[m_set.swapEyes] = pBackBuffer->GetCommonTexture()->GetSampleView(false);
++      views[!m_set.swapEyes] = Eye(pBackBuffer)->GetCommonTexture()->GetSampleView(false);
++      m_eye = 0u;
++      m_device->m_textureSlotTracking.textureDirty = ~0u;
++      m_device->m_dirty.set(D3D9DeviceDirtyFlag::Framebuffer);
++    }
++
++    if (m_log && !(m_frame % 600u)) {
++      std::fprintf(m_log, "%u draws for both %u, moved %u, single %u\n", m_frame, m_split, m_patched, m_single);
++      std::fflush(m_log);
++    }
++    m_split = m_single = m_patched = 0u;
++
++    // Ready for the next frame
++    m_finished = false;
++    m_haveLastView = m_haveView;
++    m_lastView = m_view;
++    m_haveView = false;
++    m_depth = nullptr;
++    m_frame++;
++
++    if (!(m_frame % 16u)) {
++      uint64_t time = FileTime("pulse.ini");
++
++      if (time && time != m_fileTime && Read(m_set)) {
++        m_fileTime = time;
++        bool was = m_on;
++        m_on = m_set.mode == StereoSettings::Mode::Sbs || (m_set.mode == StereoSettings::Mode::Auto && m_display);
++        if (!m_on) SetEye(0u);
++        if (m_on && !was) m_generation++;
++        if (m_log) { std::fprintf(m_log, "%u settings: on %d, %g mm, %g m, near %g, limits %g %g, hud %g\n", m_frame, m_on, m_set.separation, m_set.convergence, m_set.nearDepth, m_set.limitNear, m_set.limitFar, m_set.hudDepth); std::fflush(m_log); }
++      }
++
++      if (FILE* f = m_log ? std::fopen("stereo.dump", "r") : nullptr) {
++        char tag[64] = "";
++        if (std::fscanf(f, "%63s", tag) != 1) tag[0] = 0;
++        std::fclose(f);
++        std::remove("stereo.dump");
++        m_dump = tag;
++        m_dumpLog = tag[0] ? std::fopen(("stereo_" + m_dump + "_frame.txt").c_str(), "w") : nullptr;
++      }
++    }
++
++    return shown || m_full;
++  }
++
++
++  void D3D9Stereo::Save(const char* name, IDirect3DSurface9* pSurface) {
++    D3DSURFACE_DESC desc;
++    pSurface->GetDesc(&desc);
++
++    Com<IDirect3DSurface9> copy;
++    D3DLOCKED_RECT rect;
++    HRESULT hr = m_device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy, nullptr);
++    if (SUCCEEDED(hr)) hr = m_device->GetRenderTargetData(pSurface, copy.ptr());
++    if (SUCCEEDED(hr)) hr = copy->LockRect(&rect, nullptr, D3DLOCK_READONLY);
++    if (FAILED(hr)) { Logger::err(str::format("Pulse: dump of ", name, " failed: ", hr)); return; }
++
++    char path[128];
++    std::snprintf(path, sizeof(path), "stereo_%s_%s_%ux%u_f%u.raw", m_dump.c_str(), name, desc.Width, desc.Height, uint32_t(desc.Format));
++    if (FILE* f = std::fopen(path, "wb")) {
++      uint32_t bytes = desc.Width * (desc.Format == D3DFMT_A16B16G16R16F ? 8u : 4u);
++      for (uint32_t y = 0; y < desc.Height; y++)
++        std::fwrite(reinterpret_cast<const char*>(rect.pBits) + y * rect.Pitch, 1, bytes, f);
++      std::fclose(f);
++    }
++    copy->UnlockRect();
++  }
++
++}
+diff --git a/src/d3d9/d3d9_stereo.h b/src/d3d9/d3d9_stereo.h
+new file mode 100644
+index 00000000..babcba00
+--- /dev/null
++++ b/src/d3d9/d3d9_stereo.h
+@@ -0,0 +1,151 @@
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <memory>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "d3d9_include.h"
++#include "d3d9_pulse.h"
++
++namespace dxvk {
++
++  class D3D9CommonTexture;
++  class D3D9DeviceEx;
++  class D3D9Surface;
++  class D3D9Texture2D;
++
++  /** The right eye's copy of a render target. Lives and dies with the original. */
++  struct D3D9EyeTwin {
++    Com<D3D9Texture2D, false> texture;
++    Com<D3D9Surface,   false> surface;
++    uint32_t generation = 0u;             // stereo was off since if it is not the current one
++  };
++
++  /** The [Stereo] section of pulse.ini. All but the mode at start and the output change live. */
++  struct StereoSettings {
++    enum class Mode : uint32_t { Off, Auto, Sbs };
++    Mode  mode        = Mode::Off;
++    float separation  = 32.5f;    // of each eye from the game's camera, millimetres
++    float convergence = 4.0f;     // distance of the screen, metres. 0: infinitely far
++    float nearDepth   = 100.0f;   // percent. Things far away stay where they are
++    float limitNear   = 9.0f;     // percent of the picture's width, 0: none
++    float limitFar    = 2.5f;     // the same for things far away
++    float hudDepth    = 0.0f;     // percent of the width, positive: in front of the screen
++    bool  swapEyes    = false;
++    enum class Output : uint32_t { Auto, Half, Full };
++    Output output     = Output::Auto;
++  };
++
++  /**
++   * \brief Two eyes from one frame of the game
++   *
++   * Every draw to a target that depends on the view is made twice. The left eye goes to the game's own
++   * target, the right eye to a copy of it, and the game only ever sees the first. Exists only when
++   * pulse.ini asks for stereo as the game starts.
++   */
++  class D3D9Stereo {
++
++  public:
++
++    D3D9Stereo(D3D9DeviceEx* pDevice, const StereoSettings& settings);
++    ~D3D9Stereo();
++
++    /** The settings, or null if there is no stereo in this run. */
++    static bool Wanted(StereoSettings& settings);
++
++    void OnShader(const void* pShader, const DWORD* pCode, size_t size);
++    void OnReset();
++
++    /** True if the draw has to be made for both eyes: call SelectEye(0), draw, SelectEye(1), draw, EndDraw. */
++    bool BeginDraw(UINT primCount);
++    void SelectEye(uint32_t nth);
++    void EndDraw();
++
++    void OnStretchRect(IDirect3DSurface9* pSrc, const RECT* pSrcRect, IDirect3DSurface9* pDst, const RECT* pDstRect, D3DTEXTUREFILTERTYPE filter);
++    void OnColorFill(IDirect3DSurface9* pDst, const RECT* pRect, D3DCOLOR color);
++
++    /** Before a clear. True if there are two eyes to clear: SelectEye(0), clear, SelectEye(1), clear, EndDraw. */
++    bool BeginClear();
++
++    /** At the end of a frame. The two pictures to show side by side, left first, or false for a flat one. */
++    bool OnPresent(IDirect3DSwapChain9* pChain, D3D9Surface* pBackBuffer, std::array<Rc<DxvkImageView>, 2>& views);
++
++    /** What to bind in place of the game's own for the eye that is drawn. */
++    D3D9Surface* Eye(D3D9Surface* pSurface) const;
++    D3D9CommonTexture* Eye(D3D9CommonTexture* pTexture) const;
++
++    const Vector4* VsConstants() const { return m_vsConstants; }
++    const Vector4* PsConstants() const { return m_psConstants; }
++
++  private:
++
++    D3D9DeviceEx*   m_device;
++    StereoSettings  m_set;
++    bool            m_display = false;    // Quiver says that the display is side by side
++    bool            m_full = false;       // the screen is twice as wide as the picture
++    bool            m_on = false, m_busy = false;
++    uint32_t        m_generation = 0u;
++    uint32_t        m_eye = 0u, m_first = 0u;
++    uint32_t        m_frame = 0u;
++    uint64_t        m_fileTime = 0u;
++
++    std::unordered_map<const void*, PulseShaderInfo> m_shaders;
++
++    // Camera of the frame
++    int32_t  m_layout = 1;                // how the shaders keep matrices, 1: x of a point is v * column 0 ... see Layout
++    float    m_p00 = 0.0f, m_mainP00 = 0.0f;
++    double   m_nearZ = 0.1, m_farRatio = 1.0;
++    bool     m_haveView = false, m_haveLastView = false, m_finished = false;
++    std::array<double, 16> m_view = { }, m_lastView = { };
++    uint32_t m_cutFrame = 0u;
++    double   m_frameTime = 0.0;
++    dxvk::high_resolution_clock::time_point m_presentTime = { };
++
++    // Distance of the nearest things, read back from the depth picture some frames later
++    struct Reading { Com<IDirect3DSurface9> surface; uint32_t frame = 0u; bool pending = false; double nearZ = 0.1, farRatio = 1.0; };
++    Com<IDirect3DSurface9>  m_small;
++    std::array<Reading, 4>  m_readings;
++    Com<D3D9Surface, false> m_depth;
++    float    m_nearest = 0.0f;            // metres, eased. 0: not known
++    uint32_t m_nearestFrame = 0u;
++
++    // The draw at hand
++    std::vector<Vector4> m_vsData, m_psData;
++    const Vector4* m_vsConstants = nullptr;
++    const Vector4* m_psConstants = nullptr;
++    const PulseShaderInfo* m_vs = nullptr;
++    const PulseShaderInfo* m_ps = nullptr;
++    struct Matrix { int32_t reg; float value[16]; bool hud; float p00; };
++    std::array<Matrix, 4> m_matrices;
++    uint32_t m_matrixCount = 0u;
++    bool     m_patchPs = false;
++
++    // Tests
++    FILE*       m_log = nullptr;
++    std::string m_dump;
++    FILE*       m_dumpLog = nullptr;
++    uint32_t    m_split = 0u, m_single = 0u, m_patched = 0u;
++
++    struct Shift { float a, b, eye; };    // x' = x -+ (a * w - b), and how far the eye moved in metres
++    Shift GetShift(float p00) const;
++
++    bool EnsureTwin(D3D9Surface* pSurface);
++    void FillTwin(D3D9Surface* pSurface, const D3D9EyeTwin& twin);
++    bool IsShared(const D3D9CommonTexture* pTexture) const;
++    void SetEye(uint32_t eye);
++    void FindMatrices();
++    void FindCamera(const float* m);
++    void Patch(uint32_t eye);
++    void ReadNearest(IDirect3DSwapChain9* pChain);
++    void FindCut();
++    void Save(const char* name, IDirect3DSurface9* pSurface);
++
++    static bool Read(StereoSettings& settings);
++
++  };
++
++}
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index 1acd8302..fa444875 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -873,6 +873,9 @@ namespace dxvk {
+ 
+ 
+   void D3D9SwapChainEx::PresentImage(UINT SyncInterval) {
++    std::array<Rc<DxvkImageView>, 2> eyes;
++    bool stereo = m_parent->m_stereo != nullptr && m_parent->m_stereo->OnPresent(this, m_backBuffers[0].ptr(), eyes);
++
+     m_parent->Flush();
+ 
+     // Retrieve the image and image view to present
+@@ -881,6 +884,9 @@ namespace dxvk {
+     Rc<DxvkImage> swapImage = m_backBuffers[0]->GetCommonTexture()->GetImage();
+     Rc<DxvkImageView> swapImageView = m_backBuffers[0]->GetCommonTexture()->GetSampleView(false);
+ 
++    if (unlikely(stereo))
++      swapImageView = eyes[0];
++
+     // Presentation semaphores and WSI swap chain image
+     PresenterSync sync = { };
+     Rc<DxvkImage> backBuffer;
+@@ -918,6 +924,7 @@ namespace dxvk {
+         cHud            = m_hud,
+         cColorSpace     = m_colorspace,
+         cSrcView        = swapImageView,
++        cSrcViewRight   = eyes[1],
+         cSrcRect        = srcRect,
+         cDstView        = backBuffer->createView(viewInfo),
+         cDstRect        = dstRect,
+@@ -928,18 +935,20 @@ namespace dxvk {
+           cHud->update(*cPresenter);
+ 
+         // Update back buffer color space as necessary
+-        if (cSrcView->image()->info().colorSpace != cColorSpace) {
+-          DxvkImageUsageInfo usage = { };
+-          usage.colorSpace = cColorSpace;
++        for (const auto* view : { &cSrcView, &cSrcViewRight }) {
++          if (*view && (*view)->image()->info().colorSpace != cColorSpace) {
++            DxvkImageUsageInfo usage = { };
++            usage.colorSpace = cColorSpace;
+ 
+-          ctx->ensureImageCompatibility(cSrcView->image(), usage);
++            ctx->ensureImageCompatibility((*view)->image(), usage);
++          }
+         }
+ 
+         // Blit back buffer onto Vulkan swap chain
+         auto contextObjects = ctx->beginExternalRendering();
+ 
+         cBlitter->present(contextObjects, cHud, VkClearColorValue(),
+-          cDstView, cDstRect, cSrcView, cSrcRect);
++          cDstView, cDstRect, cSrcView, cSrcRect, cSrcViewRight);
+ 
+         // Submit command list and present
+         ctx->endFrame();
+diff --git a/src/d3d9/meson.build b/src/d3d9/meson.build
+index bff346d6..45d98bff 100644
+--- a/src/d3d9/meson.build
++++ b/src/d3d9/meson.build
+@@ -55,6 +55,7 @@ d3d9_src = [
+   'd3d9_pulse.cpp',
+   'd3d9_pulse_link.cpp',
+   'd3d9_pulse_shader.cpp',
++  'd3d9_stereo.cpp',
+   'd3d9_on_12.cpp',
+   'd3d9_bridge.cpp',
+   'd3d9_shader_analysis.cpp',
+diff --git a/src/dxvk/dxvk_swapchain_blitter.cpp b/src/dxvk/dxvk_swapchain_blitter.cpp
+index 9de90037..c8ab2e73 100644
+--- a/src/dxvk/dxvk_swapchain_blitter.cpp
++++ b/src/dxvk/dxvk_swapchain_blitter.cpp
+@@ -36,7 +36,8 @@ namespace dxvk {
+     const Rc<DxvkImageView>&  dstView,
+           VkRect2D            dstRect,
+     const Rc<DxvkImageView>&  srcView,
+-          VkRect2D            srcRect) {
++          VkRect2D            srcRect,
++    const Rc<DxvkImageView>&  srcViewRight) {
+     std::unique_lock lock(m_mutex);
+ 
+     // Fix up default present areas if necessary
+@@ -108,8 +109,17 @@ namespace dxvk {
+ 
+     ctx->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderInfo);
+ 
+-    performDraw(ctx, dstView, dstRect,
+-      srcView, srcRect, composite);
++    if (srcViewRight) {
++      VkRect2D half = dstRect;
++      half.extent.width /= 2u;
++      performDraw(ctx, dstView, half, srcView, srcRect, composite);
++
++      half.offset.x += int32_t(half.extent.width);
++      performDraw(ctx, dstView, half, srcViewRight, srcRect, composite);
++    } else {
++      performDraw(ctx, dstView, dstRect,
++        srcView, srcRect, composite);
++    }
+ 
+     if (!composite) {
+       if (hud)
+diff --git a/src/dxvk/dxvk_swapchain_blitter.h b/src/dxvk/dxvk_swapchain_blitter.h
+index 555930fc..2cb4ff48 100644
+--- a/src/dxvk/dxvk_swapchain_blitter.h
++++ b/src/dxvk/dxvk_swapchain_blitter.h
+@@ -128,6 +128,8 @@ namespace dxvk {
+      * \param [in] dstRect Destination rectangle
+      * \param [in] srcView Image to present
+      * \param [in] srcRect Source rectangle to present
++     * \param [in] srcViewRight The right eye's image. If given, the two
++     *    images take one half of the destination rectangle each.
+      */
+     void present(
+       const Rc<DxvkCommandList>&ctx,
+@@ -136,7 +138,8 @@ namespace dxvk {
+       const Rc<DxvkImageView>&  dstView,
+             VkRect2D            dstRect,
+       const Rc<DxvkImageView>&  srcView,
+-            VkRect2D            srcRect);
++            VkRect2D            srcRect,
++      const Rc<DxvkImageView>&  srcViewRight = nullptr);
+ 
+     /**
+      * \brief Sets gamma ramp
+-- 
+2.56.1
+

@@ -1,0 +1,235 @@
+From 79388381f4588831f0ecdc4512dfac3db8134e60 Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:35:14 -0700
+Subject: [PATCH 11/13] Place HUD parts at a depth the game gives, and read a
+ new shot's nearest distance at once
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9.def        |  2 ++
+ src/d3d9/d3d9_stereo.cpp | 64 +++++++++++++++++++++++++++++++++++-----
+ src/d3d9/d3d9_stereo.h   | 11 ++++++-
+ 3 files changed, 69 insertions(+), 8 deletions(-)
+
+diff --git a/src/d3d9/d3d9.def b/src/d3d9/d3d9.def
+index 96ae240f..0be88e42 100644
+--- a/src/d3d9/d3d9.def
++++ b/src/d3d9/d3d9.def
+@@ -24,6 +24,8 @@ EXPORTS
+   DXVK_RegisterAnnotation @28257 NONAME
+   DXVK_UnRegisterAnnotation @28258 NONAME
+ 
++  PulseHudPlace @28300
++
+   Direct3D9ForceHybridEnumeration @16 NONAME PRIVATE
+   
+   Direct3DCreate9On12 @20
+diff --git a/src/d3d9/d3d9_stereo.cpp b/src/d3d9/d3d9_stereo.cpp
+index bf127d62..1cc9cb81 100644
+--- a/src/d3d9/d3d9_stereo.cpp
++++ b/src/d3d9/d3d9_stereo.cpp
+@@ -78,6 +78,9 @@ namespace dxvk {
+ 
+     constexpr uint32_t SmallWidth = 96u, SmallHeight = 54u;
+ 
++    // Distance of the nearest thing in a close shot, metres
++    constexpr float CloseUp = 0.7f;
++
+   }
+ 
+ 
+@@ -126,6 +129,9 @@ namespace dxvk {
+   }
+ 
+ 
++  static D3D9Stereo* s_stereo = nullptr;
++
++
+   static bool SideBySideDisplay() {
+     return env::getEnvVar("QUIVER_DISPLAY_STEREO") == "sbs";
+   }
+@@ -144,10 +150,12 @@ namespace dxvk {
+       ", ", m_set.separation, " mm, ", m_set.convergence, " m, near ", m_set.nearDepth, "%"));
+     if (m_device->m_d3d9Options.pulseTest)
+       m_log = std::fopen("pulse_stereo.log", "w");
++    s_stereo = this;
+   }
+ 
+ 
+   D3D9Stereo::~D3D9Stereo() {
++    s_stereo = nullptr;
+     if (m_log) std::fclose(m_log);
+     if (m_dumpLog) std::fclose(m_dumpLog);
+   }
+@@ -312,6 +320,27 @@ namespace dxvk {
+   }
+ 
+ 
++  bool D3D9Stereo::SetHudPlace(float depth) {
++    m_hudPlace = std::isfinite(depth) ? depth : 0.0f;
++    return m_on;
++  }
++
++
++  float D3D9Stereo::GetHudDepth() const {
++    // Names, numbers and frames that follow someone in the scene are at the same distance
++    if (m_hudPlace > 0.0f && m_mainP00 > 0.0f) {
++      double d = double(m_hudPlace) - m_farRatio, w = d != 0.0 ? m_nearZ / d : 0.0;
++
++      if (w > 0.1 && w < 10000.0) {
++        Shift t = GetShift(m_mainP00);
++        return t.b / float(w) - t.a;
++      }
++    }
++
++    return m_set.hudDepth / 100.0f;
++  }
++
++
+   void D3D9Stereo::FindCamera(const float* m) {
+     const auto& c = m_device->m_state.vsConsts->fConsts;
+ 
+@@ -373,6 +402,9 @@ namespace dxvk {
+ 
+     if (cut) {
+       m_cutFrame = m_frame;
++      // Until this frame's own depth is there, expect a face close to the camera: the limit must not
++      // come too late, and common shots look the same with it
++      if (m_nearest <= 0.0f || m_nearest > CloseUp) m_nearest = CloseUp;
+       if (m_log) std::fprintf(m_log, "%u cut p00 %.3f\n", m_frame, m_mainP00);
+     }
+   }
+@@ -439,7 +471,7 @@ namespace dxvk {
+       }
+     }
+ 
+-    if (m_vs->hudWvp >= 0 && m_vs->hudWvp <= 252 && m_set.hudDepth != 0.0f && !m_matrixCount) {
++    if (m_vs->hudWvp >= 0 && m_vs->hudWvp <= 252 && (m_set.hudDepth != 0.0f || m_hudPlace > 0.0f) && !m_matrixCount) {
+       auto& e = m_matrices[m_matrixCount++];
+       e.reg = m_vs->hudWvp; e.hud = true; e.p00 = 0.0f;
+       std::memcpy(e.value, &c[4 * e.reg], sizeof(e.value));
+@@ -481,7 +513,7 @@ namespace dxvk {
+         state.viewport.X, state.viewport.Y, state.viewport.Width, state.viewport.Height, m_vs ? m_vs->hudWvp : -1);
+       if (m_vs && m_vs->hudWvp >= 0) {
+         auto f = reinterpret_cast<const float*>(&state.vsConsts->fConsts[m_vs->hudWvp]);
+-        std::fprintf(m_dumpLog, " m=");
++        std::fprintf(m_dumpLog, " place=%.6f hud=%.5f m=", m_hudPlace, GetHudDepth());
+         for (uint32_t i = 0; i < 16; i++) std::fprintf(m_dumpLog, "%s%.4g", i ? "," : "", f[i]);
+       }
+       std::fprintf(m_dumpLog, "\n");
+@@ -539,7 +571,7 @@ namespace dxvk {
+         auto out = reinterpret_cast<float*>(&m_vsData[e.reg]);
+ 
+         // Of the clip position only x changes: x' = x + s * (a * w - b)
+-        Shift t = e.hud ? Shift { -m_set.hudDepth / 100.0f, 0.0f, 0.0f } : GetShift(e.p00);
++        Shift t = e.hud ? Shift { -GetHudDepth(), 0.0f, 0.0f } : GetShift(e.p00);
+ 
+         if (m_layout == 1) {
+           for (uint32_t k = 0; k < 4; k++) out[4 * k] += s * t.a * e.value[4 * k + 3];
+@@ -643,12 +675,11 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9Stereo::ReadNearest(IDirect3DSwapChain9* pChain) {
+-    // Take what is ready
++  void D3D9Stereo::TakeNearest(bool wait) {
+     for (auto& r : m_readings) {
+       D3DLOCKED_RECT rect = { };
+ 
+-      if (!r.pending || FAILED(r.surface->LockRect(&rect, nullptr, D3DLOCK_READONLY | D3DLOCK_DONOTWAIT)))
++      if (!r.pending || FAILED(r.surface->LockRect(&rect, nullptr, D3DLOCK_READONLY | (wait ? 0u : D3DLOCK_DONOTWAIT))))
+         continue;
+ 
+       // The nearest things in the middle of the picture, without a few stray pixels
+@@ -688,6 +719,11 @@ namespace dxvk {
+       if (m_log && !(m_frame % 30u))
+         std::fprintf(m_log, "%u nearest %.3f eased %.3f p00 %.3f%s\n", m_frame, nearest, m_nearest, m_mainP00, m_exact ? "" : " guessed");
+     }
++  }
++
++
++  void D3D9Stereo::ReadNearest() {
++    TakeNearest(false);
+ 
+     if (m_depth == nullptr || !m_haveView)
+       return;
+@@ -710,6 +746,14 @@ namespace dxvk {
+     r.frame = m_frame;
+     r.nearZ = m_nearZ;
+     r.farRatio = m_farRatio;
++
++    // The first picture of a shot: wait for it, so that the second one has the right limit
++    if (int32_t(m_nearestFrame - m_cutFrame) < 0 && m_set.limitNear > 0.0f) {
++      auto start = dxvk::high_resolution_clock::now();
++      TakeNearest(true);
++      if (m_log) std::fprintf(m_log, "%u cut nearest %.3f waited %.2f ms\n", m_frame, m_nearest,
++        std::chrono::duration<double, std::milli>(dxvk::high_resolution_clock::now() - start).count());
++    }
+   }
+ 
+ 
+@@ -726,7 +770,7 @@ namespace dxvk {
+ 
+     if (shown) {
+       m_busy = true;
+-      ReadNearest(pChain);
++      ReadNearest();
+ 
+       if (unlikely(m_dumpLog != nullptr)) {
+         Shift t = GetShift(m_mainP00);
+@@ -818,3 +862,9 @@ namespace dxvk {
+   }
+ 
+ }
++
++
++// Called by the mod's other half, which knows the parts of the HUD
++extern "C" int __cdecl PulseHudPlace(float depth) {
++  return dxvk::s_stereo && dxvk::s_stereo->SetHudPlace(depth);
++}
+diff --git a/src/d3d9/d3d9_stereo.h b/src/d3d9/d3d9_stereo.h
+index 2eb29397..e8e40e4b 100644
+--- a/src/d3d9/d3d9_stereo.h
++++ b/src/d3d9/d3d9_stereo.h
+@@ -74,6 +74,12 @@ namespace dxvk {
+     /** At the end of a frame. The two pictures to show side by side, left first, or false for a flat one. */
+     bool OnPresent(IDirect3DSwapChain9* pChain, D3D9Surface* pBackBuffer, std::array<Rc<DxvkImageView>, 2>& views);
+ 
++    /**
++     * For the parts of the HUD drawn next: they belong to something in the scene with this z / w, or
++     * to nothing with 0. False if there is no stereo now.
++     */
++    bool SetHudPlace(float depth);
++
+     /** What to bind in place of the game's own for the eye that is drawn. */
+     D3D9Surface* Eye(D3D9Surface* pSurface) const;
+     D3D9CommonTexture* Eye(D3D9CommonTexture* pTexture) const;
+@@ -102,6 +108,7 @@ namespace dxvk {
+     bool     m_exact = false;             // the scale is the camera's own, not one guessed from an object
+     double   m_nearZ = 0.1, m_farRatio = 1.0;
+     bool     m_haveView = false, m_haveLastView = false, m_finished = false;
++    float    m_hudPlace = 0.0f;           // z / w of what the HUD's next parts belong to
+     std::array<double, 16> m_view = { }, m_lastView = { };
+     uint32_t m_cutFrame = 0u;
+     double   m_frameTime = 0.0;
+@@ -134,6 +141,7 @@ namespace dxvk {
+ 
+     struct Shift { float a, b, eye; };    // x' = x -+ (a * w - b), and how far the eye moved in metres
+     Shift GetShift(float p00) const;
++    float GetHudDepth() const;
+ 
+     bool EnsureTwin(D3D9Surface* pSurface);
+     void FillTwin(D3D9Surface* pSurface, const D3D9EyeTwin& twin);
+@@ -142,7 +150,8 @@ namespace dxvk {
+     void FindMatrices();
+     void FindCamera(const float* m);
+     void Patch(uint32_t eye);
+-    void ReadNearest(IDirect3DSwapChain9* pChain);
++    void ReadNearest();
++    void TakeNearest(bool wait);
+     void FindCut();
+     void Save(const char* name, IDirect3DSurface9* pSurface);
+ 
+-- 
+2.56.1
+

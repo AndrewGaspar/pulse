@@ -1,0 +1,499 @@
+From fce1fa04ba98aa8c5ca1bb573dc4e5c25a4122c8 Mon Sep 17 00:00:00 2001
+From: pulse <2292643+AndrewGaspar@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:22:51 -0700
+Subject: [PATCH] Stereo 3D: settings, HUD depth and picture size
+
+Reads the [Stereo] settings, loads our DXVK when 3D is on, gives the game a
+back buffer of one eye on a display that is two eyes wide, and tells DXVK at
+what depth damage numbers, target markers and skill labels belong. DXVK draws
+the second eye.
+---
+ CMakeLists.txt                                |   1 +
+ src/display/display_profile.cpp               |   1 +
+ .../ff13/rendering/composition_aspect.cpp     |  12 +-
+ src/game/titles/ff13/ui/ff13_gui.h            |   4 +-
+ src/game/titles/ff13/ui/hud_clip.cpp          |   8 +-
+ src/game/titles/ff13/ui/hud_depth.cpp         | 125 ++++++++++++++++++
+ src/game/titles/ff13/ui/hud_depth.h           |  28 ++++
+ src/launcher/command_line.cpp                 |   1 +
+ src/pulse/settings.cpp                        |  52 ++++++++
+ src/pulse/settings.h                          |  21 +++
+ src/settings/graphics_settings.h              |   1 +
+ src/settings/pulse_source.cpp                 |   7 +-
+ 12 files changed, 254 insertions(+), 7 deletions(-)
+ create mode 100644 src/game/titles/ff13/ui/hud_depth.cpp
+ create mode 100644 src/game/titles/ff13/ui/hud_depth.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b215dfd..4503c59 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -91,6 +91,7 @@ set(NOVAFIX_SOURCES
+     src/game/titles/ff13/ui/backdrop/backdrop_capture.cpp
+     src/game/titles/ff13/ui/battle_hud_layout.cpp
+     src/game/titles/ff13/ui/hud_clip.cpp
++    src/game/titles/ff13/ui/hud_depth.cpp
+     src/game/titles/ff13/ui/hud_light_parts.cpp
+     src/game/titles/ff13/ui/gui_aspect.cpp
+     src/game/titles/ff13/ui/map_alert_vfx.cpp
+diff --git a/src/display/display_profile.cpp b/src/display/display_profile.cpp
+index c19ed0d..4c44a8b 100644
+--- a/src/display/display_profile.cpp
++++ b/src/display/display_profile.cpp
+@@ -148,6 +148,7 @@ void ApplyProfile(HWND focusWindow, D3DPRESENT_PARAMETERS* parameters) {
+         if (monitor.handle) {
+             parameters->BackBufferWidth = static_cast<UINT>(monitor.bounds.right - monitor.bounds.left);
+             parameters->BackBufferHeight = static_cast<UINT>(monitor.bounds.bottom - monitor.bounds.top);
++            if (profile.stereoFullWidth) parameters->BackBufferWidth /= 2u;
+             SetBorderlessWindow(window, monitor.bounds);
+         }
+         break;
+diff --git a/src/game/titles/ff13/rendering/composition_aspect.cpp b/src/game/titles/ff13/rendering/composition_aspect.cpp
+index 7eb34a7..50dd909 100644
+--- a/src/game/titles/ff13/rendering/composition_aspect.cpp
++++ b/src/game/titles/ff13/rendering/composition_aspect.cpp
+@@ -4,6 +4,7 @@
+ #include "game/core/image_view.h"
+ #include "patch/relative_branch.h"
+ #include "patch/transaction.h"
++#include "settings/graphics_settings.h"
+ 
+ #include <array>
+ #include <cstddef>
+@@ -38,6 +39,13 @@ CompositeFn g_composite{};
+ SurfaceCopyFn g_surfaceCopy{};
+ SurfaceStretchFn g_surfaceStretch{};
+ 
++// The game fits its picture to the window's shape. With two eyes side by side the
++// window is twice as wide as the picture, which has to fill its back buffer
++bool FillsBackBuffer(const display::AspectRatio& aspect) {
++    static const bool sideBySide = settings::Active().stereoFullWidth;
++    return aspect.valid && (aspect.correctionRequired || sideBySide);
++}
++
+ void* Target(const ImageView& image, std::uint32_t rva) {
+     const auto range = image.At(rva, 1u);
+     return range ? const_cast<std::byte*>(range->data()) : nullptr;
+@@ -46,7 +54,7 @@ void* Target(const ImageView& image, std::uint32_t rva) {
+ int __cdecl CompositeHook(int mode, void* source, void* destination,
+                           float sourceAspect, float targetAspect, int flags) {
+     const auto aspect = display::CurrentAspectRatio();
+-    if (source && destination && aspect.valid && aspect.correctionRequired) {
++    if (source && destination && FillsBackBuffer(aspect)) {
+         return g_surfaceCopy(source, destination);
+     }
+     return g_composite(mode, source, destination, sourceAspect, targetAspect,
+@@ -58,7 +66,7 @@ int __cdecl SnapshotCopyHook(void* source, const void* sourceRect,
+                              int filter) {
+     const auto aspect = display::CurrentAspectRatio();
+     if (source && destination && !sourceRect && !destinationRect &&
+-        aspect.valid && aspect.correctionRequired) {
++        FillsBackBuffer(aspect)) {
+         return g_surfaceCopy(source, destination);
+     }
+     return g_surfaceStretch(source, sourceRect, destination, destinationRect,
+diff --git a/src/game/titles/ff13/ui/ff13_gui.h b/src/game/titles/ff13/ui/ff13_gui.h
+index dd8500f..8bea41c 100644
+--- a/src/game/titles/ff13/ui/ff13_gui.h
++++ b/src/game/titles/ff13/ui/ff13_gui.h
+@@ -48,7 +48,8 @@ struct GuiNode {
+     BYTE pad_98[0x10];
+     float posX;               // +0xA8
+     float posY;               // +0xAC
+-    BYTE pad_B0[0x10];
++    float posZ;               // +0xB0, z / w of what the node follows in the scene, else 0
++    BYTE pad_B4[0x0C];
+     std::int32_t resourceId;  // +0xC0
+     BYTE pad_C4[0x04];
+     void* owner;              // +0xC8
+@@ -69,6 +70,7 @@ static_assert(offsetof(GuiNode, worldMatrix) + 13u * sizeof(float) == 0x4Cu);
+ static_assert(offsetof(GuiNode, secondaryMatrix) == 0x58u);
+ static_assert(offsetof(GuiNode, posX)            == 0xA8u);
+ static_assert(offsetof(GuiNode, posY)            == 0xACu);
++static_assert(offsetof(GuiNode, posZ)            == 0xB0u);
+ static_assert(offsetof(GuiNode, resourceId)      == 0xC0u);
+ static_assert(offsetof(GuiNode, owner)           == 0xC8u);
+ static_assert(offsetof(GuiNode, dirtyFlags)      == 0xCCu);
+diff --git a/src/game/titles/ff13/ui/hud_clip.cpp b/src/game/titles/ff13/ui/hud_clip.cpp
+index 4b99104..48b98fd 100644
+--- a/src/game/titles/ff13/ui/hud_clip.cpp
++++ b/src/game/titles/ff13/ui/hud_clip.cpp
+@@ -4,6 +4,7 @@
+ #include "display/scissor_transform.h"
+ #include "game/core/image_view.h"
+ #include "game/titles/ff13/ui/ff13_gui.h"
++#include "game/titles/ff13/ui/hud_depth.h"
+ #include "game/titles/ff13/ui/hud_light_parts.h"
+ #include "game/titles/ff13/ui/scissor_fix.h"
+ #include "patch/detour32.h"
+@@ -244,6 +245,7 @@ void* __fastcall ProductDrawHook(void* product, void*, int pass) {
+     const ScopedSafeAreaClip clip(clipped && !nodesOnly);
+     const auto draw = reinterpret_cast<ProductDrawFn>(
+         gui->vtable[kProductDrawVtableSlot]);
++    const hud_depth::ScopedPlace place(hud_depth::Of(gui), &FlushQuads);
+     g_clipTopNodes = nodesOnly;
+     g_shining = {hud_light_parts::InWindow(product, g_imageBase), product};
+     void* const result = draw(product, pass);
+@@ -281,6 +283,8 @@ void DrawNode(void* nodePtr, int pass) {
+ 
+ template <NodeDrawFn* Original>
+ void __fastcall NodeDrawHook(void* nodePtr, void*, int pass) {
++    const hud_depth::ScopedPlace place(
++        static_cast<const GuiNode*>(nodePtr)->posZ, &FlushQuads);
+     const Shining shining = g_shining;
+     if (!shining.part ||
+         !hud_light_parts::Is(*shining.part, shining.product,
+@@ -371,10 +375,12 @@ bool InstallDetours(const ImageView& image) {
+         g_pictureDrawDetour.Install(
+             "ff13-gui-picture-safe-area", Target(image, kPictureDrawRva),
+             reinterpret_cast<void*>(&PictureDrawHook), kPictureDrawPrefix,
+-            reinterpret_cast<void**>(&g_pictureDraw));
++            reinterpret_cast<void**>(&g_pictureDraw)) &&
++        hud_depth::InstallDetours(image);
+ }
+ 
+ void Revert() {
++    hud_depth::Revert();
+     g_pictureDrawDetour.RevertAndClear(g_pictureDraw);
+     g_scissorEnableDetour.RevertAndClear(g_scissorEnable);
+     g_imageNodeDrawDetour.RevertAndClear(g_imageNodeDraw);
+diff --git a/src/game/titles/ff13/ui/hud_depth.cpp b/src/game/titles/ff13/ui/hud_depth.cpp
+new file mode 100644
+index 0000000..c8e4002
+--- /dev/null
++++ b/src/game/titles/ff13/ui/hud_depth.cpp
+@@ -0,0 +1,125 @@
++#include "game/titles/ff13/ui/hud_depth.h"
++
++#include "d3d9/backend.h"
++#include "patch/detour32.h"
++
++#include <array>
++#include <cmath>
++
++namespace novafix::game::ff13_ui::hud_depth {
++namespace {
++
++constexpr std::uint32_t kTargetMarkVtableRva = Rva(0x1145AC0u);
++constexpr std::uint32_t kTargetNameVtableRva = Rva(0x1141B98u);
++constexpr std::uint32_t kHandVtableRva       = Rva(0x11499E8u);
++constexpr std::uint32_t kTargetMoveRva       = Rva(0xC19F30u);
++constexpr std::uint32_t kProjectRva          = Rva(0x6B84E0u);
++constexpr std::uint32_t kCameraPointerRva    = Rva(0x26E80DCu);
++
++// Whether the target's name is at the target. Else it's in the corner.
++constexpr std::size_t kTargetNameFollowsOffset = 0xA4u;
++
++constexpr std::array<std::byte, 9> kTargetMovePrefix{
++    std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC}, std::byte{0x81},
++    std::byte{0xEC}, std::byte{0x30}, std::byte{0x01}, std::byte{0x00},
++    std::byte{0x00}};
++
++struct Vector {
++    float x, y, z, w;
++};
++
++using TargetMoveFn = void (__thiscall*)(void*, Vector, int);
++using ProjectFn = int (__thiscall*)(void*, Vector*, const Vector*, float, float);
++
++patch::Detour32 g_targetMoveDetour;
++TargetMoveFn g_targetMove{};
++ProjectFn g_project{};
++void** g_camera{};
++std::uintptr_t g_imageBase{};
++float g_targetDepth{};
++float g_targetNameX{};
++float g_targetNameY{};
++bool g_targetNameFollows{};
++
++// The game moves the target's mark and name with it, but keeps them inside the
++// screen and drops the depth on the way. So that has to be worked out again.
++void __fastcall TargetMoveHook(void* target, void*, Vector place,
++                               int onScreen) {
++    g_targetMove(target, place, onScreen);
++    Vector projected{};
++    if (!onScreen && *g_camera) {
++        g_project(*g_camera, &projected, &place, 0.0f, 0.0f);
++    }
++    g_targetDepth = projected.z;
++}
++
++// Pulse's DXVK. Returns 0 while there is no stereo 3D
++using HudPlaceFn = int (__cdecl*)(float);
++
++HudPlaceFn HudPlace() {
++    static const auto function = reinterpret_cast<HudPlaceFn>(
++        reinterpret_cast<void*>(d3d9::backend::Export("PulseHudPlace")));
++    return function;
++}
++
++thread_local bool g_placed{};
++
++} // namespace
++
++float Of(const GuiProduct* product) {
++    switch (VtableRva(product, g_imageBase)) {
++    case kTargetMarkVtableRva:
++        return g_targetDepth;
++    case kTargetNameVtableRva:
++        g_targetNameFollows = product->root &&
++            Field<int>(const_cast<GuiProduct*>(product),
++                       kTargetNameFollowsOffset) != 0;
++        if (!g_targetNameFollows) return 0.0f;
++        g_targetNameX = product->root->posX;
++        g_targetNameY = product->root->posY;
++        return g_targetDepth;
++    case kHandVtableRva:
++        // The hand points at the name while a target is chosen
++        return g_targetNameFollows && product->root &&
++                std::fabs(product->root->posX - g_targetNameX) < 100.0f &&
++                std::fabs(product->root->posY - g_targetNameY) < 50.0f
++            ? g_targetDepth
++            : 0.0f;
++    default:
++        break;
++    }
++    // The game copies the whole projected position into the node, depth too
++    return product->root ? product->root->posZ : 0.0f;
++}
++
++ScopedPlace::ScopedPlace(float depth, void (*flush)()) {
++    if (g_placed || !(depth > 1.0e-6f && depth < 1.0f)) return;
++    const auto place = HudPlace();
++    if (!place || !place(0.0f)) return;
++    flush();
++    place(depth);
++    g_placed = true;
++    flush_ = flush;
++}
++
++ScopedPlace::~ScopedPlace() {
++    if (!flush_) return;
++    flush_();
++    HudPlace()(0.0f);
++    g_placed = false;
++}
++
++bool InstallDetours(const ImageView& image) {
++    g_imageBase = reinterpret_cast<std::uintptr_t>(Target(image, 0u));
++    g_project = reinterpret_cast<ProjectFn>(Target(image, kProjectRva));
++    g_camera = reinterpret_cast<void**>(Target(image, kCameraPointerRva));
++    return g_project && g_camera &&
++        g_targetMoveDetour.Install(
++            "ff13-gui-target-depth", Target(image, kTargetMoveRva),
++            reinterpret_cast<void*>(&TargetMoveHook),
++            kTargetMovePrefix, reinterpret_cast<void**>(&g_targetMove));
++}
++
++void Revert() { g_targetMoveDetour.RevertAndClear(g_targetMove); }
++
++} // namespace novafix::game::ff13_ui::hud_depth
+diff --git a/src/game/titles/ff13/ui/hud_depth.h b/src/game/titles/ff13/ui/hud_depth.h
+new file mode 100644
+index 0000000..0d25e69
+--- /dev/null
++++ b/src/game/titles/ff13/ui/hud_depth.h
+@@ -0,0 +1,28 @@
++#pragma once
++
++#include "game/core/image_view.h"
++#include "game/titles/ff13/ui/ff13_gui.h"
++
++namespace novafix::game::ff13_ui::hud_depth {
++
++// The depth (z / w) of whom this window follows, 0 when it follows nobody.
++float Of(const GuiProduct* product);
++
++// Damage numbers, target frames, names and other parts of the HUD that follow
++// someone in the scene. While one is drawn in stereo 3D, the renderer knows how
++// far away that is. `flush` draws the quads that the game has queued.
++class ScopedPlace {
++public:
++    ScopedPlace(float depth, void (*flush)());
++    ~ScopedPlace();
++    ScopedPlace(const ScopedPlace&) = delete;
++    ScopedPlace& operator=(const ScopedPlace&) = delete;
++
++private:
++    void (*flush_)(){};
++};
++
++bool InstallDetours(const ImageView& image);
++void Revert();
++
++} // namespace novafix::game::ff13_ui::hud_depth
+diff --git a/src/launcher/command_line.cpp b/src/launcher/command_line.cpp
+index fa470f8..bca1f72 100644
+--- a/src/launcher/command_line.cpp
++++ b/src/launcher/command_line.cpp
+@@ -214,6 +214,7 @@ std::wstring BuildRewrittenWide(std::wstring_view original, const char* typeName
+         fullscreen = {static_cast<LONG>(graphics.backBufferWidth),
+                       static_cast<LONG>(graphics.backBufferHeight)};
+     }
++    if (desktopSized && graphics.stereoFullWidth) fullscreen.cx /= 2;
+     std::wstring output = RewriteWide(
+         original, graphics, gameSettings,
+         static_cast<unsigned>(fullscreen.cx),
+diff --git a/src/pulse/settings.cpp b/src/pulse/settings.cpp
+index 9500240..1ae41b6 100644
+--- a/src/pulse/settings.cpp
++++ b/src/pulse/settings.cpp
+@@ -63,6 +63,15 @@ bool Read(float& out, std::string_view text, float low, float high) {
+ }
+ 
+ // `zero` is the word for 0, which need not lie within the range
++bool ReadOrWord(float& out, std::string_view text, float low, float high,
++                const char* zero) {
++    if (Same(text, zero) || text == "0") {
++        out = 0.0f;
++        return true;
++    }
++    return Read(out, text, low, high);
++}
++
+ bool Read(unsigned& out, std::string_view text, unsigned low, unsigned high,
+           const char* zero = nullptr) {
+     if (zero && (Same(text, zero) || text == "0")) {
+@@ -183,6 +192,23 @@ const Key kKeys[]{
+     PULSE_KEY("Quality.TextureFiltering", kLive,
+               ReadOneOf(s.textureFiltering, t, {0u, 2u, 4u, 8u, 16u})),
+ 
++    PULSE_KEY("Stereo.Mode", kNextStart, Read(s.stereo, t, {"Off", "Auto", "SBS"})),
++    PULSE_KEY("Stereo.Output", kNextStart,
++              Read(s.stereoOutput, t, {"Auto", "HSBS", "SBS"})),
++    PULSE_KEY("Stereo.Separation", kLive,
++              Read(s.stereoSeparation, t, 0.0f, 100.0f)),
++    PULSE_KEY("Stereo.Convergence", kLive,
++              ReadOrWord(s.stereoConvergence, t, 0.5f, 50.0f, "Parallel")),
++    PULSE_KEY("Stereo.NearDepth", kLive,
++              Read(s.stereoNearDepth, t, 0.0f, 300.0f)),
++    PULSE_KEY("Stereo.LimitNear", kLive,
++              ReadOrWord(s.stereoLimitNear, t, 0.0f, 20.0f, "Off")),
++    PULSE_KEY("Stereo.LimitFar", kLive,
++              ReadOrWord(s.stereoLimitFar, t, 0.0f, 10.0f, "Off")),
++    PULSE_KEY("Stereo.HudDepth", kLive,
++              Read(s.stereoHudDepth, t, -3.0f, 5.0f)),
++    PULSE_KEY("Stereo.SwapEyes", kLive, Read(s.stereoSwapEyes, t)),
++
+     PULSE_KEY("HUD.Centred", kLive, Read(s.centredHud, t)),
+     PULSE_KEY("HUD.RoundMinimap", kLive, Read(s.roundMinimap, t)),
+     PULSE_KEY("HUD.MinimapSize", kLive, Read(s.minimapSize, t, 0.0f, 150.0f)),
+@@ -393,6 +419,32 @@ Settings Current() {
+     return settings;
+ }
+ 
++namespace {
++
++// Quiver sets this for a game on a display that shows two pictures side by side
++bool SideBySideDisplay() {
++    static const bool sideBySide = [] {
++        char value[16]{};
++        const DWORD length = GetEnvironmentVariableA(
++            "QUIVER_DISPLAY_STEREO", &value[0], sizeof(value));
++        return length && length < sizeof(value) && Same(&value[0], "sbs");
++    }();
++    return sideBySide;
++}
++
++} // namespace
++
++bool StereoWanted(const Settings& settings) {
++    return settings.stereo == Stereo::Sbs ||
++           (settings.stereo == Stereo::Auto && SideBySideDisplay());
++}
++
++bool StereoFullWidth(const Settings& settings) {
++    if (!StereoWanted(settings)) return false;
++    return settings.stereoOutput == StereoOutput::Full ||
++           (settings.stereoOutput == StereoOutput::Auto && SideBySideDisplay());
++}
++
+ Outcome Set(std::string_view id, std::string_view text) {
+     EnsureLoaded();
+     const Key* const key = Find(id);
+diff --git a/src/pulse/settings.h b/src/pulse/settings.h
+index c86d587..3a78e6c 100644
+--- a/src/pulse/settings.h
++++ b/src/pulse/settings.h
+@@ -17,6 +17,10 @@ enum class WindowMode { Fullscreen, Borderless, Windowed };
+ enum class VSync { GameDefault, Off, On };
+ // How the picture is shown next to the game's own SDR one
+ enum class Compare { Off, Split, Sdr };
++enum class Stereo { Off, Auto, Sbs };
++// Both eyes squeezed into the picture's width, or each in its full width. Auto
++// is full on a display that is twice as wide as an eye, which Quiver tells
++enum class StereoOutput { Auto, Half, Full };
+ enum class Prompts { Automatic, Controller, Keyboard };
+ enum class Voices { English, Japanese };
+ // Automatic is the language Steam has for the game
+@@ -65,6 +69,18 @@ struct Settings {
+     unsigned shadowDetail{4096};
+     unsigned textureFiltering{16};
+ 
++    // Our DXVK draws the two eyes and reads the file itself. Here they are only
++    // checked, for the file's other readers and writers
++    Stereo stereo{Stereo::Off};
++    StereoOutput stereoOutput{StereoOutput::Auto};
++    float stereoSeparation{32.5f};   // millimetres, each eye from the middle
++    float stereoConvergence{4.0f};   // metres, 0 = parallel
++    float stereoNearDepth{100.0f};   // percent
++    float stereoLimitNear{9.0f};     // percent of the picture's width, 0 = off
++    float stereoLimitFar{2.5f};
++    float stereoHudDepth{0.0f};
++    bool stereoSwapEyes{false};
++
+     bool centredHud{true};
+     bool roundMinimap{false};
+     float minimapSize{100.0f};   // percent, 0 = hidden
+@@ -88,6 +104,11 @@ struct Settings {
+ bool Managed();
+ Settings Current();
+ 
++// True if two eyes are drawn in this run, and if each has the full width, so that
++// the screen is twice as wide as the picture. Decided as the game starts.
++bool StereoWanted(const Settings& settings);
++bool StereoFullWidth(const Settings& settings);
++
+ enum class Outcome { Applied, NextStart, Unknown, Invalid };
+ 
+ // Sets "Section.Key" from the text the file would hold. Only live settings
+diff --git a/src/settings/graphics_settings.h b/src/settings/graphics_settings.h
+index 3ccdcbd..a9afa2f 100644
+--- a/src/settings/graphics_settings.h
++++ b/src/settings/graphics_settings.h
+@@ -23,6 +23,7 @@ struct GraphicsSettings {
+     unsigned monitorIndex{0};
+     unsigned width{1920};
+     unsigned height{1080};
++    bool stereoFullWidth{false};  // the screen is twice as wide as the picture
+     bool customBackBuffer{false};
+     unsigned backBufferWidth{1920};
+     unsigned backBufferHeight{1080};
+diff --git a/src/settings/pulse_source.cpp b/src/settings/pulse_source.cpp
+index 591d427..dc8ff4a 100644
+--- a/src/settings/pulse_source.cpp
++++ b/src/settings/pulse_source.cpp
+@@ -36,6 +36,7 @@ void Copy(GraphicsSettings& to, const pulse::Settings& from) {
+         to.backBufferWidth = from.renderSize.width;
+         to.backBufferHeight = from.renderSize.height;
+     }
++    to.stereoFullWidth = pulse::StereoFullWidth(from) && !to.customBackBuffer;
+     to.shadowResolution = from.shadowDetail;
+     to.msaaSamples = from.antiAliasing;
+     to.anisotropicFiltering = from.textureFiltering;
+@@ -72,9 +73,9 @@ void Copy(PerformanceSettings& to, const pulse::Settings& from) {
+     to.startupSound = false;
+     to.menuSounds = false;
+     to.loadedModulesNotificationMode = LoadedModulesNotificationMode::Never;
+-    // Under Proton the system's Direct3D 9 is DXVK. DLAA needs our build of it,
+-    // dxvk.dll; without that file the system's is used
+-    to.d3d9Backend = from.dlaa ? D3D9Backend::LocalDXVK : D3D9Backend::System;
++    // Under Proton the system's Direct3D 9 is DXVK. DLAA and stereo need our
++    // build of it, dxvk.dll; without that file the system's is used
++    to.d3d9Backend = from.dlaa || pulse::StereoWanted(from) ? D3D9Backend::LocalDXVK : D3D9Backend::System;
+ }
+ 
+ void Copy(InputSettings& to, const pulse::Settings& from) {
+-- 
+2.56.1
+
