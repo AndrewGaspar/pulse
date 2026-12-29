@@ -75,6 +75,16 @@ them all). Those marked "live" change within a second of saving the file. The HD
 In the lab, at 5120x1440 on an RTX 5090, basic HDR didn't lower the frame rate in battle; it used
 about 560 MB more video memory. The later extras cost about 0.1 ms a frame.
 
+## The freeze in movies
+
+Without the 60 fps limit, the game could stand still for good in a movie. So far it was only seen in the one after the start.
+At the end of each frame it asks a timer thread for a signal and waits. That thread signals first and ticks off the request
+afterwards, so when a whole frame fits in between, the next request is wiped out and its signal never comes.
+Patch 0019 swaps the two steps.
+
+In the lab, a development build without the patch froze in 3 of 11 runs of the first movie; the one freeze whose timer state was
+recorded showed exactly this. With the patch it froze in none of 12.
+
 ## DLAA
 
 NVIDIA's DLSS at full resolution in place of the game's MSAA. The game is 32-bit and DLSS isn't, so a changed

@@ -1,0 +1,171 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4503c59..28db137 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -104,6 +104,7 @@ set(NOVAFIX_SOURCES
+     src/game/titles/ff13/timing/cutscene_terminal_frame.cpp
+     src/game/titles/ff13/timing/fast_mutex.cpp
+     src/game/titles/ff13/timing/frame_pacing_runtime.cpp
++    src/game/titles/ff13/timing/frame_signal_order.cpp
+     src/game/titles/ff13/timing/step_counter_correction.cpp
+     src/game/titles/ff13/rendering/gpu_sync_opt.cpp
+     src/game/titles/ff13/rendering/nautilus_crash_fix.cpp
+diff --git a/src/game/titles/ff13/timing/frame_signal_order.cpp b/src/game/titles/ff13/timing/frame_signal_order.cpp
+new file mode 100644
+index 0000000..1e7613a
+--- /dev/null
++++ b/src/game/titles/ff13/timing/frame_signal_order.cpp
+@@ -0,0 +1,119 @@
++#include "game/titles/ff13/timing/frame_signal_order.h"
++
++#include "diagnostics/log.h"
++#include "game/core/game_profile.h"
++#include "game/core/image_view.h"
++#include "patch/relative_branch.h"
++#include "patch/transaction.h"
++
++#include <windows.h>
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <span>
++
++// The end of each frame asks for a signal (state +0x40 = -1) and waits for it without a time limit.
++// A thread that wakes every millisecond answers: it signals the event, and only then marks the
++// request as answered (+0x40 = 0).
++//
++// If the main thread gets through a whole frame between those two steps, its next request is wiped
++// out by the late mark, no signal ever comes, and the game stands still for good. At the original
++// 60 frames per second that takes a pause of 16 ms at just the wrong place. Without the limit
++// a frame of a movie is over in less than 1 ms.
++//
++// Marking first and signalling afterwards closes the gap: a new request can only follow the signal.
++namespace novafix::game::ff13_frame_signal_order {
++namespace {
++
++constexpr std::uint32_t kRegionRva = 0x00A8D35Au;
++constexpr std::uint32_t kSignalRva = 0x00A8D3C0u;
++constexpr std::size_t kCallOffset = 0x0Cu;
++constexpr std::size_t kMarkOffset = 0x3Bu;
++constexpr std::size_t kAnsweredOffset = 0x40u;
++
++constexpr std::array<std::uint8_t, 0x42> kRegion{
++    0x8B, 0x4D, 0xC8, 0x83, 0x79, 0x40, 0xFF, 0x75, 0x39,       // if (request == -1)
++    0x8B, 0x4D, 0xC8, 0xE8, 0x55, 0x00, 0x00, 0x00,             //   signal
++    0x8B, 0x55, 0xC8, 0x8B, 0x45, 0xC8, 0xF3, 0x0F, 0x10, 0x02, //   frames until the next
++    0xF3, 0x0F, 0x5E, 0x40, 0x04, 0xF3, 0x0F, 0x58, 0x05,
++    0x6C, 0x03, 0x0B, 0x01, 0xF3, 0x0F, 0x2C, 0xC8, 0x89, 0x4D,
++    0xDC, 0x8B, 0x55, 0xC8, 0x8B, 0x45, 0xDC, 0x89, 0x42, 0x3C,
++    0x8B, 0x4D, 0xC8, 0xC7, 0x41, 0x40, 0x00, 0x00, 0x00, 0x00, //   request = 0
++};
++// The address of a constant, which moves with the module
++constexpr std::size_t kConstantOffset = 0x24u;
++
++constexpr std::array<std::uint8_t, 7> kNops{
++    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
++
++using SignalFn = int(__thiscall*)(BYTE*);
++
++INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
++std::unique_ptr<patch::Transaction> g_patch;
++SignalFn g_signal{};
++bool g_installed{};
++
++int __fastcall MarkThenSignal(BYTE* state, void*) {
++    InterlockedExchange(
++        reinterpret_cast<volatile LONG*>(state + kAnsweredOffset), 0);
++    return g_signal(state);
++}
++
++BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
++    if (CurrentProfile().title != Title::FinalFantasyXIII ||
++        !Supports(Capability::FramePacing)) {
++        return TRUE;
++    }
++    const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
++    if (!image) return TRUE;
++    const auto range = image->At(kRegionRva, kRegion.size());
++    if (!range || !image->At(kSignalRva, 1u)) return TRUE;
++
++    auto* const region = const_cast<std::byte*>(
++        reinterpret_cast<const std::byte*>(range->data()));
++    std::array<std::uint8_t, kRegion.size()> found{};
++    std::memcpy(found.data(), region, found.size());
++    std::memcpy(found.data() + kConstantOffset,
++                kRegion.data() + kConstantOffset, sizeof(std::uint32_t));
++    if (found != kRegion) {
++        LogWarning("XIII frame signal order skipped: byte contract mismatch");
++        return TRUE;
++    }
++
++    const auto call = patch::EncodeRelativeCall32(
++        reinterpret_cast<std::uintptr_t>(region + kCallOffset),
++        reinterpret_cast<std::uintptr_t>(&MarkThenSignal));
++    if (!call) return TRUE;
++
++    g_signal = reinterpret_cast<SignalFn>(
++        reinterpret_cast<std::uintptr_t>(image->Bytes().data()) + kSignalRva);
++    const auto expected = std::as_bytes(std::span{kRegion});
++    g_patch = std::make_unique<patch::Transaction>(
++        "ff13-frame-signal-order", std::span<std::byte>(region, kRegion.size()),
++        patch::registry::Kind::Detour);
++    // The new order first. With both marks in place for a moment the game is as before
++    if (g_patch->Add(kCallOffset, expected.subspan(kCallOffset, call->size()), *call) &&
++        g_patch->Add(kMarkOffset, expected.subspan(kMarkOffset, kNops.size()),
++                     std::as_bytes(std::span{kNops}))) {
++        g_installed = g_patch->Apply() == patch::ApplyStatus::Applied;
++    }
++    if (g_installed) {
++        Log("XIII frame signal order installed: a request for the next frame can no longer be lost");
++    } else {
++        LogWarning("XIII frame signal order skipped: patch failed");
++        g_patch.reset();
++    }
++    return TRUE;
++}
++
++} // namespace
++
++bool Initialize() {
++    InitOnceExecuteOnce(&g_once, &InitializeImpl, nullptr, nullptr);
++    return g_installed;
++}
++
++} // namespace novafix::game::ff13_frame_signal_order
+diff --git a/src/game/titles/ff13/timing/frame_signal_order.h b/src/game/titles/ff13/timing/frame_signal_order.h
+new file mode 100644
+index 0000000..2f8d102
+--- /dev/null
++++ b/src/game/titles/ff13/timing/frame_signal_order.h
+@@ -0,0 +1,8 @@
++#pragma once
++
++namespace novafix::game::ff13_frame_signal_order {
++
++// Before the game makes its frame timer
++bool Initialize();
++
++} // namespace novafix::game::ff13_frame_signal_order
+diff --git a/src/runtime/bootstrap.cpp b/src/runtime/bootstrap.cpp
+index 835c60f..bfd5558 100644
+--- a/src/runtime/bootstrap.cpp
++++ b/src/runtime/bootstrap.cpp
+@@ -15,6 +15,7 @@
+ #include "game/titles/ff13/rendering/simd_math_opt.h"
+ #include "game/titles/ff13/saves/save_list_names.h"
+ #include "game/titles/ff13/timing/fast_mutex.h"
++#include "game/titles/ff13/timing/frame_signal_order.h"
+ #include "game/titles/ff13/ui/addon_notification.h"
+ #include "game/core/game_profile.h"
+ #include "game/titles/ff13_2/ui/addon_notification.h"
+@@ -194,6 +195,7 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID parameter, PVOID*) {
+         if (compat::compatibility::AllowsNovaFixChanges()) {
+             patch::DetourBatchScope batch;
+             game::ff13_fast_mutex::Initialize();
++            game::ff13_frame_signal_order::Initialize();
+             game::ff13_simd_math_opt::Initialize();
+             game::ff13_gpu_sync_opt::Initialize();
+             batch.Commit();
